@@ -1,0 +1,5 @@
+// Top-level build file. AGP version matches the proven SpinJacket Screens
+// setup (AGP 8.5.2 / Gradle 8.7 / Java 17 / compileSdk 34 / minSdk 22).
+plugins {
+    id 'com.android.application' version '8.5.2' apply false
+}

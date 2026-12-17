@@ -1,0 +1,33 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.spinjacket.sourcespike'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.spinjacket.sourcespike"
+        minSdk 22
+        targetSdk 34
+        versionCode 1
+        versionName "0.1"
+    }
+
+    buildTypes {
+        debug {
+            // plain debug APK; no signing config needed
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    // Deliberately ZERO external dependencies: framework classes only
+    // (HttpURLConnection, DatagramSocket, WifiManager). Keeps the build
+    // simple and fast, like the SpinJacket Screens wrapper apps.
+}
