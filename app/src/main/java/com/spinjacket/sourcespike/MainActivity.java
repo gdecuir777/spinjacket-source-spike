@@ -51,7 +51,7 @@ import java.util.concurrent.TimeUnit;
 public class MainActivity extends Activity {
 
     private TextView logView;
-    private ScrollView logScroll;
+    private ScrollView rootScroll;
     private ImageView coverView;
     private EditText ipField;
     private LinearLayout speakerList;
@@ -75,7 +75,7 @@ public class MainActivity extends Activity {
         setContentView(R.layout.activity_main);
 
         logView = findViewById(R.id.log);
-        logScroll = findViewById(R.id.logScroll);
+        rootScroll = findViewById(R.id.rootScroll);
         coverView = findViewById(R.id.cover);
         ipField = findViewById(R.id.ipField);
         speakerList = findViewById(R.id.speakerList);
@@ -111,7 +111,7 @@ public class MainActivity extends Activity {
         final String line = "[" + clock.format(new Date()) + "] " + msg + "\n";
         ui.post(() -> {
             logView.append(line);
-            logScroll.post(() -> logScroll.fullScroll(ScrollView.FOCUS_DOWN));
+            rootScroll.post(() -> rootScroll.fullScroll(ScrollView.FOCUS_DOWN));
         });
     }
 

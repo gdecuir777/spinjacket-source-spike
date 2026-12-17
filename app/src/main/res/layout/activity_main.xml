@@ -1,93 +1,95 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/rootScroll"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:orientation="vertical"
     android:background="#0b0f17"
+    android:fillViewport="true"
     android:padding="16dp">
 
-    <TextView
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="SpinJacket - Source Spike (Sonos / BluOS)"
-        android:textColor="#4fd1c5"
-        android:textStyle="bold"
-        android:textSize="18sp"
-        android:paddingBottom="8dp"/>
-
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:orientation="horizontal">
+        android:orientation="vertical">
 
-        <Button
-            android:id="@+id/btnDiscover"
-            android:layout_width="0dp"
+        <TextView
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="Discover Sonos"/>
+            android:text="SpinJacket - Source Spike (Sonos / BluOS)"
+            android:textColor="#4fd1c5"
+            android:textStyle="bold"
+            android:textSize="18sp"
+            android:paddingBottom="8dp"/>
 
-        <Button
-            android:id="@+id/btnStop"
-            android:layout_width="0dp"
+        <LinearLayout
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="Stop"/>
-    </LinearLayout>
+            android:orientation="horizontal">
 
-    <LinearLayout
-        android:id="@+id/speakerList"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="vertical"
-        android:paddingTop="4dp"/>
+            <Button
+                android:id="@+id/btnDiscover"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Discover Sonos"/>
 
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="horizontal"
-        android:paddingTop="8dp">
+            <Button
+                android:id="@+id/btnStop"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Stop"/>
+        </LinearLayout>
 
-        <EditText
-            android:id="@+id/ipField"
-            android:layout_width="0dp"
+        <LinearLayout
+            android:id="@+id/speakerList"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:hint="Or type a speaker IP (e.g. 192.168.1.50)"
-            android:textColorHint="#64748b"
-            android:textColor="#e2e8f0"
-            android:inputType="text"
-            android:imeOptions="actionDone"
-            android:maxLines="1"/>
+            android:orientation="vertical"
+            android:paddingTop="4dp"/>
 
-        <Button
-            android:id="@+id/btnReadIp"
-            android:layout_width="wrap_content"
+        <LinearLayout
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="Read IP"/>
-    </LinearLayout>
+            android:orientation="horizontal"
+            android:paddingTop="8dp">
 
-    <ImageView
-        android:id="@+id/cover"
-        android:layout_width="match_parent"
-        android:layout_height="180dp"
-        android:paddingTop="8dp"
-        android:paddingBottom="8dp"
-        android:adjustViewBounds="true"
-        android:scaleType="fitCenter"/>
+            <EditText
+                android:id="@+id/ipField"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:hint="Or type a speaker IP (e.g. 192.168.1.50)"
+                android:textColorHint="#64748b"
+                android:textColor="#e2e8f0"
+                android:inputType="text"
+                android:imeOptions="actionDone"
+                android:maxLines="1"/>
 
-    <ScrollView
-        android:id="@+id/logScroll"
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1">
+            <Button
+                android:id="@+id/btnReadIp"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Read IP"/>
+        </LinearLayout>
+
+        <ImageView
+            android:id="@+id/cover"
+            android:layout_width="120dp"
+            android:layout_height="120dp"
+            android:paddingTop="8dp"
+            android:paddingBottom="8dp"
+            android:adjustViewBounds="true"
+            android:scaleType="fitStart"/>
 
         <TextView
             android:id="@+id/log"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:paddingTop="4dp"
             android:fontFamily="monospace"
             android:textColor="#cbd5e1"
-            android:textSize="12sp"/>
-    </ScrollView>
-</LinearLayout>
+            android:textSize="12sp"
+            android:textIsSelectable="true"/>
+    </LinearLayout>
+</ScrollView>
