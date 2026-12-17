@@ -1,6 +1,8 @@
 package com.spinjacket.sourcespike;
 
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.net.wifi.WifiManager;
@@ -15,6 +17,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -43,10 +46,10 @@ import java.util.concurrent.TimeUnit;
  * on the LAN, read what is playing, and turn it into on-screen art. Cover art
  * here is a throwaway iTunes lookup standing in for the real broker resolver.
  *
- * This build: after discovery you get a BUTTON per speaker - tap the one that
- * is playing (e.g. Office). The read logs the transport state and the raw
- * now-playing fields, with a GetMediaInfo + stream-content fallback, so a
- * failed read shows exactly what the speaker returned.
+ * Read loop: once a speaker answers, its protocol (Sonos / BluOS) is remembered,
+ * so a momentary timeout is treated as a RETRYABLE hiccup (keep the last track
+ * on screen) rather than "not a speaker". Only a genuinely unreachable IP, or a
+ * long run of failures, is reported.
  */
 public class MainActivity extends Activity {
 
@@ -63,7 +66,9 @@ public class MainActivity extends Activity {
     private WifiManager.MulticastLock multicastLock;
 
     private volatile String currentIp = null;
+    private volatile String proto = null;     // "sonos" | "bluos" | null (unknown yet)
     private volatile String lastTrackKey = "";
+    private int consecFail = 0;
     private final Map<String, String> roomNames = new LinkedHashMap<>();
     private final SimpleDateFormat clock = new SimpleDateFormat("HH:mm:ss", Locale.US);
 
@@ -83,10 +88,12 @@ public class MainActivity extends Activity {
 
         Button btnDiscover = findViewById(R.id.btnDiscover);
         Button btnStop = findViewById(R.id.btnStop);
+        Button btnCopy = findViewById(R.id.btnCopy);
         Button btnReadIp = findViewById(R.id.btnReadIp);
 
         btnDiscover.setOnClickListener(v -> io.execute(this::discoverSonos));
         btnStop.setOnClickListener(v -> { stopPolling(); log("Stopped."); });
+        btnCopy.setOnClickListener(v -> copyLog());
         btnReadIp.setOnClickListener(v -> {
             String ip = ipField.getText().toString().trim();
             if (ip.isEmpty()) { log("Type a speaker IP first."); return; }
@@ -113,6 +120,16 @@ public class MainActivity extends Activity {
             logView.append(line);
             rootScroll.post(() -> rootScroll.fullScroll(ScrollView.FOCUS_DOWN));
         });
+    }
+
+    private void copyLog() {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(ClipData.newPlainText("spike-log", logView.getText().toString()));
+            Toast.makeText(this, "Log copied to clipboard", Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            log("Copy failed: " + e);
+        }
     }
 
     // ------------------------------------------------------------- discovery
@@ -192,6 +209,8 @@ public class MainActivity extends Activity {
     // --------------------------------------------------------------- polling
     private void readSpeaker(String ip, String room) {
         currentIp = ip;
+        proto = null;
+        consecFail = 0;
         lastTrackKey = "";
         log("Reading " + room + " (" + ip + ") every 4s ...");
         startPolling();
@@ -216,52 +235,74 @@ public class MainActivity extends Activity {
     private void readNowPlaying() {
         String ip = currentIp;
         if (ip == null) return;
-        try {
-            String state = sonosTransportState(ip);          // null if not Sonos
-            String[] np = sonosNowPlaying(ip);               // {title,artist,album,diag} or null
-            if (np == null) {                                // not Sonos -> try BluOS
+
+        String[] np = null;
+        String state = "?";
+
+        // Sonos path (either unknown-and-trying, or already confirmed Sonos).
+        if (proto == null || proto.equals("sonos")) {
+            try {
+                state = sonosTransportState(ip);
+                np = sonosNowPlaying(ip);
+                proto = "sonos";
+            } catch (Exception se) {
+                if ("sonos".equals(proto)) { transientFail(ip, se); return; }
+                // else: unknown -> fall through and try BluOS
+            }
+        }
+
+        // BluOS path (either unknown-and-trying, or already confirmed BluOS).
+        if (np == null && (proto == null || proto.equals("bluos"))) {
+            try {
                 String[] b = bluosNowPlaying(ip);
-                if (b == null) { log("No Sonos/BluOS reader matched " + ip + " (:1400 / :11000)."); return; }
                 np = new String[]{b[0], b[1], b[2], "(bluos)"};
                 state = "(bluos)";
-            }
-            String title = np[0], artist = np[1], album = np[2], diag = np[3];
-
-            if (title.isEmpty() && artist.isEmpty()) {
-                log("[" + roomFor(ip) + "] state=" + state + " -> nothing parsed. " + diag);
+                proto = "bluos";
+            } catch (Exception be) {
+                if ("bluos".equals(proto)) { transientFail(ip, be); return; }
+                log("Could not reach " + roomFor(ip) + " on :1400 (Sonos) or :11000 (BluOS). Retrying...");
                 return;
             }
-            String key = title + "\u0001" + artist;
-            if (key.equals(lastTrackKey)) return;
-            lastTrackKey = key;
-
-            log("[" + roomFor(ip) + "] NOW PLAYING: " + title + "  -  " + artist
-                    + (album.isEmpty() ? "" : "  [" + album + "]") + "   (state=" + state + ")");
-            fetchCover(artist, title);
-        } catch (Exception e) {
-            log("Read error (" + ip + "): " + e);
         }
+
+        if (np == null) return;
+        consecFail = 0;
+
+        String title = np[0], artist = np[1], album = np[2], diag = np[3];
+        if (title.isEmpty() && artist.isEmpty()) {
+            log("[" + roomFor(ip) + "] state=" + state + " -> nothing parsed. " + diag);
+            return;
+        }
+        String key = title + "\u0001" + artist;
+        if (key.equals(lastTrackKey)) return;
+        lastTrackKey = key;
+
+        log("[" + roomFor(ip) + "] NOW PLAYING: " + title + "  -  " + artist
+                + (album.isEmpty() ? "" : "  [" + album + "]") + "   (state=" + state + ")");
+        fetchCover(artist, title);
+    }
+
+    /** A confirmed speaker that failed THIS poll - a hiccup, not a lost speaker. */
+    private void transientFail(String ip, Exception e) {
+        consecFail++;
+        if (consecFail <= 3) {
+            log("[" + roomFor(ip) + "] read hiccup, retrying (" + consecFail + ")");
+        } else if (consecFail == 4) {
+            log("[" + roomFor(ip) + "] still retrying; keeping the last track on screen.");
+        }
+        // Beyond that, stay quiet so a long outage does not spam the log.
     }
 
     // ----------------------------------------------------------- Sonos read
-    private String sonosTransportState(String ip) {
-        try {
-            String r = soap(ip, "GetTransportInfo", "<InstanceID>0</InstanceID>");
-            String s = between(r, "<CurrentTransportState>", "</CurrentTransportState>");
-            return s != null ? s : "?";
-        } catch (Exception e) {
-            return null; // not a Sonos at this IP
-        }
+    private String sonosTransportState(String ip) throws Exception {
+        String r = soap(ip, "GetTransportInfo", "<InstanceID>0</InstanceID>");
+        String s = between(r, "<CurrentTransportState>", "</CurrentTransportState>");
+        return s != null ? s : "?";
     }
 
-    /** Returns {title, artist, album, diag} or null if this IP is not a Sonos. */
-    private String[] sonosNowPlaying(String ip) {
-        String resp;
-        try {
-            resp = soap(ip, "GetPositionInfo", "<InstanceID>0</InstanceID>");
-        } catch (Exception e) {
-            return null;
-        }
+    /** {title, artist, album, diag}. Throws if the Sonos SOAP call itself fails. */
+    private String[] sonosNowPlaying(String ip) throws Exception {
+        String resp = soap(ip, "GetPositionInfo", "<InstanceID>0</InstanceID>");
         String meta = between(resp, "<TrackMetaData>", "</TrackMetaData>");
         String metaU = (meta == null) ? "" : unescapeXml(meta);
         String title = "", artist = "", album = "", stream = "";
@@ -272,35 +313,27 @@ public class MainActivity extends Activity {
             album = orEmpty(between(metaU, "<upnp:album>", "</upnp:album>")).trim();
             stream = orEmpty(between(metaU, "<r:streamContent>", "</r:streamContent>")).trim();
         }
-        // Radio / line-in: the live track often arrives as "Artist - Title" in streamContent.
-        if (title.isEmpty() && !stream.isEmpty()) {
+        if (title.isEmpty() && !stream.isEmpty()) {   // radio / line-in: "Artist - Title"
             int dash = stream.indexOf(" - ");
             if (dash > 0) { artist = stream.substring(0, dash).trim(); title = stream.substring(dash + 3).trim(); }
             else title = stream;
         }
-        String diag = "posInfo: metaPresent=" + (meta != null)
-                + " stream='" + clip(stream, 48) + "'";
-
-        // Fallback: GetMediaInfo (container / grouped / service cases).
-        if (title.isEmpty() && artist.isEmpty()) {
+        String diag = "posInfo: metaPresent=" + (meta != null) + " stream='" + clip(stream, 48) + "'";
+        if (title.isEmpty() && artist.isEmpty()) {     // fallback: GetMediaInfo
             try {
                 String m = soap(ip, "GetMediaInfo", "<InstanceID>0</InstanceID>");
                 String curi = orEmpty(between(m, "<CurrentURI>", "</CurrentURI>"));
                 String cmeta = between(m, "<CurrentURIMetaData>", "</CurrentURIMetaData>");
                 if (cmeta != null) {
-                    String cu = unescapeXml(cmeta);
-                    String t = orEmpty(between(cu, "<dc:title>", "</dc:title>")).trim();
+                    String t = orEmpty(between(unescapeXml(cmeta), "<dc:title>", "</dc:title>")).trim();
                     if (!t.isEmpty()) title = t;
                 }
                 diag += " | mediaInfo: curURI='" + clip(curi, 60) + "'";
-            } catch (Exception e) {
-                diag += " | mediaInfo err: " + e;
-            }
+            } catch (Exception ignore) { /* keep the posInfo diag */ }
         }
         return new String[]{title, artist, album, diag};
     }
 
-    /** One Sonos AVTransport SOAP call. */
     private String soap(String ip, String action, String innerArgs) throws Exception {
         String body =
                 "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" " +
@@ -312,13 +345,9 @@ public class MainActivity extends Activity {
     }
 
     // ----------------------------------------------------------- BluOS read
-    private String[] bluosNowPlaying(String ip) {
-        String xml;
-        try {
-            xml = httpGet("http://" + ip + ":11000/Status", 4000);
-        } catch (Exception e) {
-            return null;
-        }
+    /** Throws if :11000/Status is unreachable (i.e. not a BluOS). */
+    private String[] bluosNowPlaying(String ip) throws Exception {
+        String xml = httpGet("http://" + ip + ":11000/Status", 4000);
         String title = orEmpty(between(xml, "<name>", "</name>"));
         if (title.isEmpty()) title = orEmpty(between(xml, "<title1>", "</title1>"));
         String artist = orEmpty(between(xml, "<artist>", "</artist>"));
