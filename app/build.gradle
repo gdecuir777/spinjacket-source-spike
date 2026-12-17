@@ -14,9 +14,21 @@ android {
         versionName "0.1"
     }
 
+    signingConfigs {
+        debug {
+            // Committed, stable debug key so every cloud build signs identically
+            // and new APKs UPDATE in place instead of forcing an uninstall.
+            // A debug key is not sensitive (password is the well-known "android").
+            storeFile rootProject.file('debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
+    }
+
     buildTypes {
         debug {
-            // plain debug APK; no signing config needed
+            signingConfig signingConfigs.debug
         }
     }
 
