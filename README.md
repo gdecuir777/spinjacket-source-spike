@@ -1,20 +1,26 @@
 # SpinJacket - Standalone Source Spike
 
-A throwaway proof: can an Android / Fire OS device, **with no PC**, find a
-Sonos or BluOS player on the local network, read what is playing, and turn it
-into on-screen art? If yes, the standalone Fire TV path is mostly wiring you
-already have.
+An Android / Fire OS device, **with no PC**, finds a Sonos or BluOS player on the
+local network, reads what is playing, resolves the cover on the **broker**, and
+renders the **real SpinJacket jacket full-screen**. This is the standalone Fire TV
+path proven end to end (tasks #231 + #232).
 
-This is a SPIKE, not product code. The cover art here is a placeholder iTunes
-lookup; the real resolver will live on the broker.
+How it works: the app embeds a tiny localhost server (`DisplayServer`) that serves
+the real `/tv` display engine (`local_display.html`, unchanged) at `/localtv` and
+feeds it now-playing state at `/localtv/state` - the same contract the PC app's
+Flask server uses. A WebView loads `http://127.0.0.1:<port>/localtv`; the LAN read
+loop pushes `title/artist` + the broker-resolved cover into the server; the web
+engine draws the jacket. No PC anywhere. Cover art comes from the broker
+`/resolve` endpoint (not the old placeholder iTunes lookup).
 
 ---
 
 ## What it does
-- **Discover Sonos** button -> SSDP multicast search for Sonos players, lists any it finds, starts reading the first one.
-- **Read IP** -> type a speaker's IP and read it directly. Works for **Sonos** (port 1400) **and BluOS** (port 11000); it auto-detects which.
-- Every 4 seconds it reads now-playing and, when the track changes, logs `title - artist [album]` and shows a placeholder cover.
-- Everything prints to the on-screen log (reading logcat on a Fire TV is painful).
+- **Discover Sonos** button -> SSDP multicast search for Sonos players, lists any it finds.
+- Tap a speaker (or type its IP + **Read IP**) -> the screen switches to the **full-screen jacket display**. Works for **Sonos** (port 1400) **and BluOS** (port 11000); it auto-detects which.
+- Every 4 seconds it reads now-playing; on a track change it resolves the cover on the broker and the web display updates to the new jacket.
+- **Back** returns to the speaker list.
+- The picker screen still logs everything (reading logcat on a Fire TV is painful); the jacket itself is the real `/tv` engine.
 
 **Why the two buttons:** they split the risk. "Discover" tests multicast
 discovery; "Read IP" tests the now-playing read by itself. If Discover finds
@@ -57,12 +63,14 @@ Put the phone / Fire TV on the **same Wi-Fi as the speaker.**
 ---
 
 ## What "pass" looks like
-- **Discovery** lists your Sonos (ideal), OR
-- **Read IP** shows `NOW PLAYING` lines that change when the track changes.
+- Pick the speaker that's playing -> the screen fills with the **album jacket** for
+  the current song, blurred cover behind it, title/artist shown, and it **changes
+  when the song changes**. Idle (nothing playing) shows the SpinJacket logo.
+- That proves the whole PC-free loop: LAN read -> broker `/resolve` -> real `/tv`
+  display, all on the stick.
 
-Either proves the device can be the "ear" on the LAN with no PC. Report back
-what the on-screen log says (especially any multicast / timeout / cleartext
-errors) and we take the next step.
+If the jacket doesn't appear, press Back to return to the picker and report what the
+log says (multicast / timeout / cleartext / resolve errors).
 
 ---
 

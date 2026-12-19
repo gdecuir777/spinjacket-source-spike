@@ -10,7 +10,12 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.method.ScrollingMovementMethod;
+import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ImageView;
@@ -40,16 +45,23 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 /**
- * SpinJacket standalone source spike.
+ * SpinJacket standalone source spike -> standalone DISPLAY (tasks #231 + #232).
  *
- * Proves a Fire OS / Android device can, with NO PC, find a Sonos/BluOS player
- * on the LAN, read what is playing, and turn it into on-screen art. Cover art
- * here is a throwaway iTunes lookup standing in for the real broker resolver.
+ * Proves a Fire OS / Android device can, with NO PC, find a Sonos/BluOS player on
+ * the LAN, read what is playing, resolve the cover on the BROKER (/resolve), and
+ * render the real SpinJacket jacket full-screen.
+ *
+ * HOW: the device embeds a tiny localhost HTTP server (DisplayServer) that serves
+ * the real /tv display engine (local_display.html, unchanged) at /localtv and feeds
+ * it now-playing state at /localtv/state - exactly the contract the PC app's Flask
+ * server uses. A WebView loads http://127.0.0.1:<port>/localtv; the LAN read loop
+ * pushes title/artist + the broker-resolved cover into the server; the web engine
+ * draws it. No PC anywhere.
  *
  * Read loop: once a speaker answers, its protocol (Sonos / BluOS) is remembered,
- * so a momentary timeout is treated as a RETRYABLE hiccup (keep the last track
- * on screen) rather than "not a speaker". Only a genuinely unreachable IP, or a
- * long run of failures, is reported.
+ * so a momentary timeout is treated as a RETRYABLE hiccup (keep the last track on
+ * screen) rather than "not a speaker". Only a genuinely unreachable IP, or a long
+ * run of failures, is reported. Press Back to return to the speaker list.
  */
 public class MainActivity extends Activity {
 
@@ -64,6 +76,13 @@ public class MainActivity extends Activity {
     private ScheduledExecutorService poller;
     private ScheduledFuture<?> pollTask;
     private WifiManager.MulticastLock multicastLock;
+
+    private WebView web;
+    private DisplayServer server;
+    private volatile boolean displaying = false;
+
+    // The broker that resolves cover art (same endpoint the standalone stick uses).
+    private static final String BROKER = "https://connect.spinjacket.com";
 
     private volatile String currentIp = null;
     private volatile String proto = null;     // "sonos" | "bluos" | null (unknown yet)
@@ -103,11 +122,76 @@ public class MainActivity extends Activity {
         btnDiscover.requestFocus();
         log("Ready. Put this device on the SAME Wi-Fi as the speaker.");
         log("Tap 'Discover Sonos', then tap the speaker that's playing.");
+
+        startDisplayServer();
+    }
+
+    /** Load the /tv engine from assets and start the localhost server that feeds it. */
+    private void startDisplayServer() {
+        io.execute(() -> {
+            try {
+                String html;
+                try (InputStream is = getAssets().open("local_display.html")) {
+                    html = new String(readAll(is), "UTF-8");
+                }
+                server = new DisplayServer(html, this::log);
+                server.start();
+            } catch (Exception e) {
+                log("Display server failed to start: " + e);
+            }
+        });
+    }
+
+    /** Swap the whole screen to the full-screen web display (the real jacket). */
+    private void showDisplay() {
+        if (server == null || server.getPort() < 0) {
+            log("Display server not ready yet; try again in a second.");
+            return;
+        }
+        ui.post(() -> {
+            if (web == null) {
+                web = new WebView(this);
+                WebSettings s = web.getSettings();
+                s.setJavaScriptEnabled(true);
+                s.setDomStorageEnabled(true);
+                s.setMediaPlaybackRequiresUserGesture(false);
+                web.setWebViewClient(new WebViewClient());
+                web.setBackgroundColor(0xFF000000);
+            }
+            setContentView(web);
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            hideSystemUi();
+            displaying = true;
+            web.loadUrl("http://127.0.0.1:" + server.getPort() + "/localtv");
+            log("Showing full-screen display (web engine). Press Back to return to the speaker list.");
+        });
+    }
+
+    private void hideSystemUi() {
+        try {
+            getWindow().getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_FULLSCREEN
+                  | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                  | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                  | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        } catch (Exception ignored) {}
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (displaying) {
+            displaying = false;
+            stopPolling();
+            recreate();   // full re-init: old activity's onDestroy stops the server, onCreate starts fresh
+            return;
+        }
+        super.onBackPressed();
     }
 
     @Override
     protected void onDestroy() {
         stopPolling();
+        if (server != null) { server.stop(); server = null; }
         io.shutdownNow();
         releaseMulticast();
         super.onDestroy();
@@ -214,6 +298,7 @@ public class MainActivity extends Activity {
         lastTrackKey = "";
         log("Reading " + room + " (" + ip + ") every 4s ...");
         startPolling();
+        showDisplay();   // swap to the full-screen jacket; the read loop feeds it
     }
 
     private void startPolling() {
@@ -279,7 +364,33 @@ public class MainActivity extends Activity {
 
         log("[" + roomFor(ip) + "] NOW PLAYING: " + title + "  -  " + artist
                 + (album.isEmpty() ? "" : "  [" + album + "]") + "   (state=" + state + ")");
-        fetchCover(artist, title);
+        onTrack(title, artist, album);
+    }
+
+    /** New track: resolve the cover on the broker (the real resolver, not iTunes) and
+     *  push title/artist/cover into the display server for the web engine to render. */
+    private void onTrack(final String title, final String artist, final String album) {
+        if (server != null) server.update(title, artist, album, "");   // show text immediately
+        io.execute(() -> {
+            String cover = resolveCover(title, artist, album);
+            if (server != null) server.update(title, artist, album, cover == null ? "" : cover);
+            log(cover != null ? "  cover resolved via broker." : "  (broker returned no cover)");
+        });
+    }
+
+    /** POST title/artist/album to the broker /resolve endpoint; return the cover URL or null. */
+    private String resolveCover(String title, String artist, String album) {
+        try {
+            String body = "{\"title\":\"" + jsonEsc(title) + "\",\"artist\":\"" + jsonEsc(artist)
+                    + "\",\"album\":\"" + jsonEsc(album) + "\"}";
+            String json = httpPostJson(BROKER + "/resolve", body, 15000);
+            String cover = between(json, "\"cover\":\"", "\"");
+            if (cover == null) return null;              // {"cover":null} or absent
+            return cover.replace("\\/", "/");
+        } catch (Exception e) {
+            log("  resolve error: " + e);
+            return null;
+        }
     }
 
     /** A confirmed speaker that failed THIS poll - a hiccup, not a lost speaker. */
@@ -357,27 +468,43 @@ public class MainActivity extends Activity {
         return new String[]{unescapeXml(title).trim(), unescapeXml(artist).trim(), unescapeXml(album).trim()};
     }
 
-    // ------------------------------------------------- cover (PLACEHOLDER)
-    private void fetchCover(String artist, String title) {
-        try {
-            String term = URLEncoder.encode((artist + " " + title).trim(), "UTF-8");
-            String json = httpGet("https://itunes.apple.com/search?term=" + term
-                    + "&entity=song&limit=1", 5000);
-            String art = between(json, "\"artworkUrl100\":\"", "\"");
-            if (art == null) { log("  (no placeholder cover found)"); return; }
-            art = art.replace("\\/", "/").replace("100x100bb", "600x600bb");
-            byte[] img = httpGetBytes(art, 6000);
-            final Bitmap bmp = BitmapFactory.decodeByteArray(img, 0, img.length);
-            if (bmp != null) {
-                ui.post(() -> coverView.setImageBitmap(bmp));
-                log("  cover loaded (placeholder iTunes art).");
-            }
-        } catch (Exception e) {
-            log("  cover lookup error: " + e);
+    // ------------------------------------------------------------- HTTP util
+    private String httpPostJson(String url, String jsonBody, int timeout) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(timeout);
+        c.setReadTimeout(timeout);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/json");
+        try (OutputStream os = c.getOutputStream()) {
+            os.write(jsonBody.getBytes("UTF-8"));
+        }
+        try (InputStream in = c.getInputStream()) {
+            return new String(readAll(in), "UTF-8");
+        } finally {
+            c.disconnect();
         }
     }
 
-    // ------------------------------------------------------------- HTTP util
+    private static String jsonEsc(String s) {
+        if (s == null) return "";
+        StringBuilder b = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            switch (ch) {
+                case '"':  b.append("\\\""); break;
+                case '\\': b.append("\\\\"); break;
+                case '\n': b.append("\\n"); break;
+                case '\r': b.append("\\r"); break;
+                case '\t': b.append("\\t"); break;
+                default:
+                    if (ch < 0x20) b.append(String.format("\\u%04x", (int) ch));
+                    else b.append(ch);
+            }
+        }
+        return b.toString();
+    }
+
     private String httpGet(String url, int timeout) throws Exception {
         return new String(httpGetBytes(url, timeout), "UTF-8");
     }
