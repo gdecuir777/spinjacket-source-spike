@@ -16,7 +16,7 @@ engine draws the jacket. No PC anywhere. Cover art comes from the broker
 ---
 
 ## What it does
-- **Discover Sonos** button -> SSDP multicast search for Sonos players, lists any it finds.
+- **Discover** button -> finds Sonos (SSDP multicast) AND BluOS (mDNS/Bonjour `_musc._tcp`) players, lists any it finds. (BluOS keeps listening a few seconds longer than the 3s Sonos scan.)
 - Tap a speaker (or type its IP + **Read IP**) -> the screen switches to the **full-screen jacket display**. Works for **Sonos** (port 1400) **and BluOS** (port 11000); it auto-detects which.
 - Every 4 seconds it reads now-playing; on a track change it resolves the cover on the broker and the web display updates to the new jacket.
 - **Back** returns to the speaker list.

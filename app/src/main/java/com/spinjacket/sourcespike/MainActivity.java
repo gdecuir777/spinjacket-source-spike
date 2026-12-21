@@ -5,6 +5,8 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
 import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.os.Handler;
@@ -77,6 +79,13 @@ public class MainActivity extends Activity {
     private ScheduledFuture<?> pollTask;
     private WifiManager.MulticastLock multicastLock;
 
+    // BluOS discovers over mDNS/Bonjour (_musc._tcp), NOT the Sonos SSDP above.
+    private NsdManager nsd;
+    private NsdManager.DiscoveryListener bluosListener;
+    private final java.util.ArrayDeque<NsdServiceInfo> resolveQueue = new java.util.ArrayDeque<>();
+    private boolean resolving = false;
+    private static final String BLUOS_SERVICE = "_musc._tcp.";
+
     private WebView web;
     private DisplayServer server;
     private volatile boolean displaying = false;
@@ -87,6 +96,8 @@ public class MainActivity extends Activity {
     private volatile String currentIp = null;
     private volatile String proto = null;     // "sonos" | "bluos" | null (unknown yet)
     private volatile String lastTrackKey = "";
+    private volatile String lastPushedKey = "";   // last track actually DELIVERED to the display (self-heal)
+    private final ExecutorService resolveExec = Executors.newSingleThreadExecutor();
     private int consecFail = 0;
     private final Map<String, String> roomNames = new LinkedHashMap<>();
     private final SimpleDateFormat clock = new SimpleDateFormat("HH:mm:ss", Locale.US);
@@ -110,7 +121,7 @@ public class MainActivity extends Activity {
         Button btnCopy = findViewById(R.id.btnCopy);
         Button btnReadIp = findViewById(R.id.btnReadIp);
 
-        btnDiscover.setOnClickListener(v -> io.execute(this::discoverSonos));
+        btnDiscover.setOnClickListener(v -> io.execute(this::discoverAll));
         btnStop.setOnClickListener(v -> { stopPolling(); log("Stopped."); });
         btnCopy.setOnClickListener(v -> copyLog());
         btnReadIp.setOnClickListener(v -> {
@@ -121,7 +132,7 @@ public class MainActivity extends Activity {
 
         btnDiscover.requestFocus();
         log("Ready. Put this device on the SAME Wi-Fi as the speaker.");
-        log("Tap 'Discover Sonos', then tap the speaker that's playing.");
+        log("Tap 'Discover' (finds Sonos via SSDP + BluOS via mDNS), then tap the speaker that's playing.");
 
         startDisplayServer();
     }
@@ -191,8 +202,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         stopPolling();
+        stopBluosDiscovery();
         if (server != null) { server.stop(); server = null; }
         io.shutdownNow();
+        resolveExec.shutdownNow();
         releaseMulticast();
         super.onDestroy();
     }
@@ -217,11 +230,35 @@ public class MainActivity extends Activity {
     }
 
     // ------------------------------------------------------------- discovery
-    private void discoverSonos() {
-        log("Discovering Sonos via SSDP (3s) ...");
-        roomNames.clear();
+    /** Kick BOTH discovery paths: BluOS over mDNS (async) + Sonos over SSDP (blocking ~3s). */
+    private void discoverAll() {
+        synchronized (roomNames) { roomNames.clear(); }
         ui.post(() -> speakerList.removeAllViews());
-        acquireMulticast();
+        acquireMulticast();                 // held for the whole window (SSDP + mDNS)
+        startBluosDiscovery();              // BluOS via mDNS (_musc._tcp), async
+        discoverSonosScan();                // Sonos via SSDP, blocks ~3s
+        ui.postDelayed(() -> {
+            stopBluosDiscovery();
+            releaseMulticast();
+            synchronized (roomNames) {
+                if (roomNames.isEmpty())
+                    log("No players found. Type the speaker IP + 'Read IP' to test a known device.");
+            }
+        }, 12000);                          // keep mDNS listening a few more seconds, then close the window
+    }
+
+    /** Add a discovered speaker once (thread-safe: SSDP runs on one thread, mDNS callbacks on another). */
+    private void addSpeaker(String ip, String name, String kind) {
+        synchronized (roomNames) {
+            if (roomNames.containsKey(ip)) return;
+            roomNames.put(ip, name);
+        }
+        log("  found (" + kind + "): " + name + "  (" + ip + ")");
+        addSpeakerButton(ip, name);
+    }
+
+    private void discoverSonosScan() {
+        log("Sonos: SSDP scan (3s) ...");
         try {
             DatagramSocket sock = new DatagramSocket();
             sock.setReuseAddress(true);
@@ -248,25 +285,71 @@ public class MainActivity extends Activity {
                         String ip = resp.getAddress().getHostAddress();
                         if (!roomNames.containsKey(ip)) {
                             String room = sonosRoomName(ip);
-                            roomNames.put(ip, room);
-                            log("  found: " + room + " (" + ip + ")");
-                            addSpeakerButton(ip, room);
+                            addSpeaker(ip, room, "Sonos");
                         }
                     }
                 } catch (java.net.SocketTimeoutException ste) { /* keep waiting */ }
             }
             sock.close();
         } catch (Exception e) {
-            log("Discovery error: " + e);
-        } finally {
-            releaseMulticast();
+            log("Sonos SSDP error: " + e);
         }
+        log("Sonos scan done. TAP the speaker that's playing. (BluOS still listening a few more seconds.)");
+    }
 
-        if (roomNames.isEmpty()) {
-            log("No Sonos found by multicast. Type the speaker IP and tap 'Read IP' to test the read alone.");
-        } else {
-            log("Found " + roomNames.size() + ". TAP the speaker that is playing (e.g. Office).");
+    // ---------------------------------------------------- BluOS mDNS discovery
+    private void startBluosDiscovery() {
+        try {
+            if (nsd == null) nsd = (NsdManager) getSystemService(NSD_SERVICE);
+            stopBluosDiscovery();
+            bluosListener = new NsdManager.DiscoveryListener() {
+                public void onDiscoveryStarted(String t) { log("BluOS: mDNS scan (_musc._tcp) ..."); }
+                public void onServiceFound(NsdServiceInfo info) { queueResolve(info); }
+                public void onServiceLost(NsdServiceInfo info) {}
+                public void onDiscoveryStopped(String t) {}
+                public void onStartDiscoveryFailed(String t, int err) { log("BluOS mDNS start failed (" + err + ")"); }
+                public void onStopDiscoveryFailed(String t, int err) {}
+            };
+            nsd.discoverServices(BLUOS_SERVICE, NsdManager.PROTOCOL_DNS_SD, bluosListener);
+        } catch (Exception e) {
+            log("BluOS discovery error: " + e);
         }
+    }
+
+    private synchronized void queueResolve(NsdServiceInfo info) {
+        resolveQueue.add(info);
+        pumpResolve();
+    }
+
+    // Resolve ONE service at a time: concurrent NsdManager.resolveService calls fail on
+    // older Android (FAILURE_ALREADY_ACTIVE), so serialize them.
+    private synchronized void pumpResolve() {
+        if (resolving || resolveQueue.isEmpty() || nsd == null) return;
+        resolving = true;
+        NsdServiceInfo next = resolveQueue.poll();
+        try {
+            nsd.resolveService(next, new NsdManager.ResolveListener() {
+                public void onServiceResolved(NsdServiceInfo s) {
+                    try {
+                        String ip = (s.getHost() != null) ? s.getHost().getHostAddress() : null;
+                        String name = s.getServiceName();
+                        if (ip != null) addSpeaker(ip, (name != null && !name.isEmpty()) ? name : ip, "BluOS");
+                    } catch (Exception e) { log("  BluOS resolve read error: " + e); }
+                    synchronized (MainActivity.this) { resolving = false; pumpResolve(); }
+                }
+                public void onResolveFailed(NsdServiceInfo s, int err) {
+                    synchronized (MainActivity.this) { resolving = false; pumpResolve(); }
+                }
+            });
+        } catch (Exception e) {
+            log("  BluOS resolve error: " + e);
+            resolving = false;
+        }
+    }
+
+    private void stopBluosDiscovery() {
+        try { if (nsd != null && bluosListener != null) nsd.stopServiceDiscovery(bluosListener); } catch (Exception ignored) {}
+        bluosListener = null;
     }
 
     private void addSpeakerButton(final String ip, final String room) {
@@ -359,21 +442,34 @@ public class MainActivity extends Activity {
             return;
         }
         String key = title + "\u0001" + artist;
-        if (key.equals(lastTrackKey)) return;
-        lastTrackKey = key;
-
-        log("[" + roomFor(ip) + "] NOW PLAYING: " + title + "  -  " + artist
-                + (album.isEmpty() ? "" : "  [" + album + "]") + "   (state=" + state + ")");
-        onTrack(title, artist, album);
+        if (!key.equals(lastTrackKey)) {
+            lastTrackKey = key;
+            log("[" + roomFor(ip) + "] NOW PLAYING: " + title + "  -  " + artist
+                    + (album.isEmpty() ? "" : "  [" + album + "]") + "   (state=" + state + ")");
+        }
+        // ALWAYS make sure the display has the current track. onTrack self-heals: if an
+        // earlier push was lost (the display server wasn't ready yet), it re-pushes on the
+        // next read until it lands, so the screen can't stay stuck on the fallback logo
+        // while a song is playing.
+        onTrack(title, artist, album, key);
     }
 
-    /** New track: resolve the cover on the broker (the real resolver, not iTunes) and
-     *  push title/artist/cover into the display server for the web engine to render. */
-    private void onTrack(final String title, final String artist, final String album) {
-        if (server != null) server.update(title, artist, album, "");   // show text immediately
-        io.execute(() -> {
+    /** Ensure the display has the current track: push title/artist now, resolve the cover
+     *  on the broker, then push the cover. SELF-HEALING: keyed by lastPushedKey (what the
+     *  display actually received), NOT lastTrackKey (what we've logged). If the server
+     *  wasn't ready when the track first appeared, the next read re-pushes it - this is the
+     *  fix for "stuck on the logo until I restart the app." */
+    private void onTrack(final String title, final String artist, final String album, final String key) {
+        if (server == null) return;               // not ready yet; retried next read (lastPushedKey unchanged)
+        if (key.equals(lastPushedKey)) return;    // already delivered to the display
+        lastPushedKey = key;
+        server.update(title, artist, album, "");  // show text immediately
+        log("  -> sent to display: " + title + " - " + artist);
+        resolveExec.execute(() -> {
             String cover = resolveCover(title, artist, album);
-            if (server != null) server.update(title, artist, album, cover == null ? "" : cover);
+            if (server != null && key.equals(lastPushedKey)) {   // ignore a stale resolve if the track moved on
+                server.update(title, artist, album, cover == null ? "" : cover);
+            }
             log(cover != null ? "  cover resolved via broker." : "  (broker returned no cover)");
         });
     }
