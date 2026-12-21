@@ -3,6 +3,7 @@ package com.spinjacket.sourcespike;
 import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.net.nsd.NsdManager;
@@ -12,6 +13,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.method.ScrollingMovementMethod;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -95,6 +97,15 @@ public class MainActivity extends Activity {
     // The broker that resolves cover art (same endpoint the standalone stick uses).
     private static final String BROKER = "https://connect.spinjacket.com";
 
+    // Owner account binding (reuses the display pairing flow): token -> license ->
+    // tier + the owner's R2 assets. Persisted so pairing happens once.
+    private SharedPreferences prefs;
+    private volatile String token = "";
+    private volatile String deviceId = "";
+    private View pairView;                        // on-screen pairing-code overlay
+    private volatile boolean pairing = false;
+    private static final int PAIR_CODE_ID = 0x5C0DE;   // programmatic view id for the code label
+
     private volatile String currentIp = null;
     private volatile String proto = null;     // "sonos" | "bluos" | null (unknown yet)
     private volatile String lastTrackKey = "";
@@ -138,11 +149,21 @@ public class MainActivity extends Activity {
             readSpeaker(ip, roomNames.containsKey(ip) ? roomNames.get(ip) : ip);
         });
 
+        prefs = getSharedPreferences("spinjacket", MODE_PRIVATE);
+        token = nz(prefs.getString("sj_token", ""));
+        deviceId = nz(prefs.getString("sj_device_id", ""));
+
         btnDiscover.requestFocus();
         log("Ready. Put this device on the SAME Wi-Fi as the speaker.");
         log("Tap 'Discover' (finds Sonos via SSDP + BluOS via mDNS), then tap the speaker that's playing.");
 
         startDisplayServer();
+
+        if (token.isEmpty()) {
+            startPairing();                 // bind this display to the owner's account
+        } else {
+            log("Account linked (this display is claimed).");
+        }
     }
 
     /** Load the /tv engine from assets and start the localhost server that feeds it. */
@@ -155,10 +176,106 @@ public class MainActivity extends Activity {
                 }
                 server = new DisplayServer(html, this::log);
                 server.start();
+                server.setBrokerAuth(BROKER, token);   // may be "" until pairing completes
             } catch (Exception e) {
                 log("Display server failed to start: " + e);
             }
         });
+    }
+
+    // ---------------------------------------------------- owner account binding
+    /** Reuse the display pairing flow: ask the broker for a code, show it, and poll
+     *  until the owner claims it in the portal. On success persist the token and wire
+     *  it into the display server (tier + the owner's R2 assets then apply). */
+    private void startPairing() {
+        if (pairing) return;
+        pairing = true;
+        io.execute(() -> {
+            try {
+                String res = httpPostJson(BROKER + "/display/pair", "{}", 15000);
+                String did = between(res, "\"device_id\":\"", "\"");
+                String code = between(res, "\"code\":\"", "\"");
+                if (did == null || code == null) { log("Pairing: broker did not return a code."); pairing = false; return; }
+                deviceId = did;
+                prefs.edit().putString("sj_device_id", deviceId).apply();
+                log("Pairing code: " + code + "  (claim it in your Spinjacket portal)");
+                final String fcode = code;
+                ui.post(() -> showPairView(fcode));
+                long deadline = System.currentTimeMillis() + 15 * 60 * 1000L;   // broker code TTL
+                while (pairing && System.currentTimeMillis() < deadline) {
+                    try { Thread.sleep(3000); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                    String st = httpGet(BROKER + "/display/pair-status?device_id=" + URLEncoder.encode(deviceId, "UTF-8"), 10000);
+                    if (st != null && st.contains("\"paired\":true")) {
+                        String tok = between(st, "\"token\":\"", "\"");
+                        if (tok != null && !tok.isEmpty()) {
+                            token = tok;
+                            prefs.edit().putString("sj_token", token).apply();
+                            if (server != null) server.setBrokerAuth(BROKER, token);
+                            log("Account linked. This display is now claimed.");
+                            ui.post(this::hidePairView);
+                            break;
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                log("Pairing error: " + e);
+            } finally {
+                pairing = false;
+            }
+        });
+    }
+
+    /** Full-screen overlay showing the pairing code + how to claim it. 'Skip' proceeds
+     *  unbound (basic display: no owner branding/tier, minimal look). */
+    private void showPairView(String code) {
+        if (pairView == null) {
+            LinearLayout v = new LinearLayout(this);
+            v.setOrientation(LinearLayout.VERTICAL);
+            v.setGravity(Gravity.CENTER);
+            v.setBackgroundColor(0xFF0b0b12);
+            v.setPadding(48, 48, 48, 48);
+
+            TextView t1 = new TextView(this);
+            t1.setText("Link this display to your Spinjacket account");
+            t1.setTextColor(0xFFFFFFFF);
+            t1.setTextSize(22);
+            t1.setGravity(Gravity.CENTER);
+
+            TextView tCode = new TextView(this);
+            tCode.setId(PAIR_CODE_ID);
+            tCode.setText(code);
+            tCode.setTextColor(0xFF00E5FF);
+            tCode.setTextSize(64);
+            tCode.setGravity(Gravity.CENTER);
+            tCode.setPadding(0, 32, 0, 32);
+
+            TextView t2 = new TextView(this);
+            t2.setText("In your Spinjacket owner portal, open Displays, choose Add a screen, and enter this code.");
+            t2.setTextColor(0xFFBBBBBB);
+            t2.setTextSize(16);
+            t2.setGravity(Gravity.CENTER);
+
+            Button skip = new Button(this);
+            skip.setText("Skip for now (basic display)");
+            skip.setOnClickListener(x -> { pairing = false; hidePairView(); log("Skipped account link (basic display)."); });
+
+            v.addView(t1);
+            v.addView(tCode);
+            v.addView(t2);
+            v.addView(skip);
+            pairView = v;
+            root.addView(pairView, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        } else {
+            TextView tCode = pairView.findViewById(PAIR_CODE_ID);
+            if (tCode != null) tCode.setText(code);
+            pairView.setVisibility(View.VISIBLE);
+        }
+        pairView.bringToFront();
+    }
+
+    private void hidePairView() {
+        if (pairView != null) pairView.setVisibility(View.GONE);
     }
 
     /** Layer the full-screen web display OVER the picker. No Activity recreate, so the
@@ -590,6 +707,9 @@ public class MainActivity extends Activity {
             }
             if (server != null && key.equals(lastPushedKey)) {   // ignore a stale resolve if the track moved on
                 server.update(title, artist, album, cover == null ? "" : cover);
+                // Pull the owner's composed look from the broker (tier-gated + assets) and
+                // merge it over the live now-playing. Only when bound to an account.
+                if (!token.isEmpty()) refreshLook(title, artist, album, cover == null ? "" : cover);
             }
             log(cover != null ? "  cover resolved via broker." : "  (broker returned no cover, after retry)");
         });
@@ -726,6 +846,57 @@ public class MainActivity extends Activity {
     }
 
     // ------------------------------------------------------------- HTTP util
+    /** Ask the broker to COMPOSE the full render look for this now-playing (tier-gated,
+     *  owner assets), then hand it to the display server. Per-song, but cheap (the broker
+     *  composer makes no external calls). Failure leaves the last look (or minimal) in place. */
+    private void refreshLook(String title, String artist, String album, String cover) {
+        try {
+            String payload = postLocalState(title, artist, album, cover);
+            if (payload != null && server != null) server.setComposed(payload);
+        } catch (Exception e) {
+            log("  look compose error: " + e);
+        }
+    }
+
+    /** POST now-playing to the broker /display/local-state; return the composed payload
+     *  object (JSON) or null. */
+    private String postLocalState(String title, String artist, String album, String cover) throws Exception {
+        String body = "{\"token\":\"" + jsonEsc(token) + "\",\"now_playing\":{"
+                + "\"title\":\"" + jsonEsc(title) + "\","
+                + "\"artist\":\"" + jsonEsc(artist) + "\","
+                + "\"album\":\"" + jsonEsc(album) + "\","
+                + "\"art_url\":\"" + jsonEsc(cover) + "\","
+                + "\"source\":\"standalone\",\"is_spotify\":false}}";
+        String res = httpPostJson(BROKER + "/display/local-state", body, 12000);
+        return extractJsonObject(res, "\"payload\":");
+    }
+
+    /** Extract the brace-balanced JSON object following `afterKey` in `s` (quote/escape
+     *  aware), e.g. the payload object in {"ok":true,"payload":{...}}. Null if absent. */
+    private static String extractJsonObject(String s, String afterKey) {
+        if (s == null) return null;
+        int k = s.indexOf(afterKey);
+        if (k < 0) return null;
+        int i = s.indexOf('{', k + afterKey.length());
+        if (i < 0) return null;
+        int depth = 0; boolean inStr = false, esc = false;
+        for (int j = i; j < s.length(); j++) {
+            char ch = s.charAt(j);
+            if (inStr) {
+                if (esc) esc = false;
+                else if (ch == '\\') esc = true;
+                else if (ch == '"') inStr = false;
+            } else {
+                if (ch == '"') inStr = true;
+                else if (ch == '{') depth++;
+                else if (ch == '}') { depth--; if (depth == 0) return s.substring(i, j + 1); }
+            }
+        }
+        return null;
+    }
+
+    private static String nz(String s) { return s == null ? "" : s; }
+
     private String httpPostJson(String url, String jsonBody, int timeout) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setConnectTimeout(timeout);

@@ -1,11 +1,16 @@
 package com.spinjacket.sourcespike;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.URL;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -19,8 +24,16 @@ import java.util.concurrent.Executors;
  * This lets local_display.html run BYTE-FOR-BYTE identical to the PC/TV display -
  * the native layer only populates the state; the web engine does all the drawing.
  *
- * Only simple GETs are served (the engine never POSTs on the local path), and
- * every response is Connection: close, so no keep-alive bookkeeping is needed.
+ * LOOK vs NOW-PLAYING (standalone design): the full render "look" (background,
+ * branding, layout, text, mode, etc.) is COMPOSED BY THE BROKER (one composer, next
+ * to the engine - see broker /display/local-state) and handed here via setComposed().
+ * The now-playing (title/artist/cover) is set here via update() as the LAN reader
+ * resolves it, so text/cover still update instantly without waiting on a broker call.
+ * stateJson() merges the two: the broker look with the live now-playing spliced in.
+ * Owner assets (logo/scene) are pulled from the broker through /localtv/asset using
+ * the pairing token, so the stick shows the owner's branding like a paired TV.
+ *
+ * Only simple GETs are served, and every response is Connection: close.
  */
 public class DisplayServer {
 
@@ -40,12 +53,26 @@ public class DisplayServer {
     private volatile String artUrl = "";
     private volatile long rev = 1;          // bumped on every change; 1 so the first poll renders
 
+    // Broker-composed "look" payload (full render-state minus the live now-playing,
+    // which we splice in per poll). Null until the first compose lands -> minimal fallback.
+    private volatile String composed = null;
+    // Pairing token + broker base, for proxying owner assets (logo/scene) from R2.
+    private volatile String brokerBase = "";
+    private volatile String token = "";
+
     public DisplayServer(String html, Log log) {
         this.html = html != null ? html : "<html><body>no engine</body></html>";
         this.log = log;
     }
 
     public int getPort() { return port; }
+
+    /** Bind the broker + pairing token so /localtv/asset can proxy owner assets. */
+    public void setBrokerAuth(String base, String tok) { this.brokerBase = nz(base); this.token = nz(tok); }
+
+    /** Set the broker-composed look payload (JSON object string). Bumps rev so the
+     *  engine re-renders on its next poll. */
+    public void setComposed(String payloadJson) { this.composed = payloadJson; this.rev++; }
 
     public synchronized void start() throws Exception {
         if (running) return;
@@ -108,14 +135,54 @@ public class DisplayServer {
             } else if (path.equals("/localtv/state")) {
                 writeResponse(c, 200, "application/json; charset=utf-8",
                         stateJson(param(query, "since")).getBytes(StandardCharsets.UTF_8));
+            } else if (path.equals("/localtv/asset")) {
+                proxyAsset(c, query);
             } else {
-                // /localtv/asset and anything else: not needed for the blur-background MVP
                 writeResponse(c, 404, "text/plain; charset=utf-8", "not found".getBytes(StandardCharsets.UTF_8));
             }
         } catch (Exception e) {
             if (log != null) log.line("display server handle error: " + e);
         } finally {
             try { c.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    /** Proxy an owner asset (logo/scene/cover) from the broker's R2 using the pairing
+     *  token. Static engine assets (vinyl/bokeh) and anything unbound -> 404, which the
+     *  engine handles by falling back (gradient / embedded default logo). */
+    private void proxyAsset(Socket c, String query) throws Exception {
+        String name = param(query, "name");
+        String kind = null;
+        if (name.equals("logo")) kind = "logo";
+        else if (name.equals("cover")) kind = "cover";
+        else if (name.equals("scene")) kind = "scene:" + udec(param(query, "s"));
+        // vinyl / bokeh / slide etc. are not provided in step 1
+        if (kind == null || token.isEmpty() || brokerBase.isEmpty()) {
+            writeResponse(c, 404, "text/plain; charset=utf-8", "not found".getBytes(StandardCharsets.UTF_8));
+            return;
+        }
+        HttpURLConnection conn = null;
+        try {
+            String url = brokerBase + "/display/asset?token=" + URLEncoder.encode(token, "UTF-8")
+                    + "&kind=" + URLEncoder.encode(kind, "UTF-8");
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(8000);
+            conn.setRequestMethod("GET");
+            int code = conn.getResponseCode();
+            if (code != 200) {
+                writeResponse(c, 404, "text/plain; charset=utf-8", "not found".getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+            String ct = conn.getContentType();
+            if (ct == null || ct.isEmpty()) ct = "image/jpeg";
+            byte[] body;
+            try (InputStream in = conn.getInputStream()) { body = readAll(in); }
+            writeResponse(c, 200, ct, body);
+        } catch (Exception e) {
+            writeResponse(c, 404, "text/plain; charset=utf-8", "not found".getBytes(StandardCharsets.UTF_8));
+        } finally {
+            if (conn != null) conn.disconnect();
         }
     }
 
@@ -126,19 +193,43 @@ public class DisplayServer {
             return "{\"build\":\"local\",\"changed\":false,\"revision\":\"" + r + "\"}";
         }
         boolean fallback = title.isEmpty() && artist.isEmpty();
+        String look = composed;
+        if (look != null) {
+            // Splice the LIVE now-playing into the broker's composed look, and override
+            // showing_fallback by the current play/idle state (the composed value is
+            // only right for the moment it was composed). now_playing has no nested
+            // braces, so the first '}' after it closes it.
+            String np = nowPlayingJson();
+            int i = look.indexOf("\"now_playing\":{");
+            if (i >= 0) {
+                int e = look.indexOf("}", i);
+                if (e > i) look = look.substring(0, i) + np + look.substring(e + 1);
+            }
+            look = look.replace("\"showing_fallback\":true", "\"showing_fallback\":" + fallback)
+                       .replace("\"showing_fallback\":false", "\"showing_fallback\":" + fallback);
+            return "{\"build\":\"local\",\"changed\":true,\"revision\":\"" + r + "\",\"payload\":" + look + "}";
+        }
+        // Fallback minimal payload (pre-binding or broker unreachable): still shows the
+        // cover on a blurred background so the stick is never blank.
         String payload =
-            "{\"now_playing\":{" +
-                "\"title\":\"" + esc(title) + "\"," +
-                "\"artist\":\"" + esc(artist) + "\"," +
-                "\"art_url\":\"" + esc(artUrl) + "\"," +
-                "\"art_mode\":\"album\"," +
-                "\"is_spotify\":false}," +
+            "{" + nowPlayingJson() + "," +
             "\"background\":{\"bg_style\":\"blur\"}," +
             "\"layout\":{\"art_size\":\"full\",\"art_position\":\"center\"}," +
             "\"text\":{\"show_track\":true,\"title_color\":\"#ffffff\",\"artist_color\":\"#cccccc\"}," +
             "\"branding\":{\"show_logo\":true}," +
             "\"mode\":{\"display_mode\":\"standard\",\"showing_fallback\":" + fallback + "}}";
         return "{\"build\":\"local\",\"changed\":true,\"revision\":\"" + r + "\",\"payload\":" + payload + "}";
+    }
+
+    /** The live now-playing object (album-art mode). Spliced into the composed look. */
+    private String nowPlayingJson() {
+        return "\"now_playing\":{" +
+                "\"title\":\"" + esc(title) + "\"," +
+                "\"artist\":\"" + esc(artist) + "\"," +
+                "\"album\":\"" + esc(album) + "\"," +
+                "\"art_url\":\"" + esc(artUrl) + "\"," +
+                "\"art_mode\":\"album\"," +
+                "\"is_spotify\":false}";
     }
 
     private void writeResponse(Socket c, int code, String contentType, byte[] body) throws Exception {
@@ -167,7 +258,21 @@ public class DisplayServer {
         return "";
     }
 
+    /** Minimal percent-decode for a query value (scene name may be encoded). */
+    private static String udec(String s) {
+        if (s == null || s.isEmpty()) return "";
+        try { return java.net.URLDecoder.decode(s, "UTF-8"); } catch (Exception e) { return s; }
+    }
+
     private static String nz(String s) { return s == null ? "" : s; }
+
+    private byte[] readAll(InputStream in) throws Exception {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+        return bos.toByteArray();
+    }
 
     /** Minimal JSON string escaping. */
     private static String esc(String s) {
