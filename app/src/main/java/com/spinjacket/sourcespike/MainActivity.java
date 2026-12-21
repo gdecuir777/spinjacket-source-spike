@@ -442,6 +442,14 @@ public class MainActivity extends Activity {
                 diag += " | mediaInfo: curURI='" + clip(curi, 60) + "'";
             } catch (Exception ignore) { /* keep the posInfo diag */ }
         }
+        // Sonos DIDL metadata is DOUBLE XML-escaped: the SOAP body escapes the whole
+        // DIDL once (undone by the unescapeXml(meta) above -> real tags), but the text
+        // INSIDE <dc:title> etc. is still entity-escaped (e.g. Stayin&apos; Alive). A
+        // second decode turns those into real characters, which fixes BOTH the on-screen
+        // text AND the /resolve query (a garbled title never matches a cover).
+        title = unescapeXml(title);
+        artist = unescapeXml(artist);
+        album = unescapeXml(album);
         return new String[]{title, artist, album, diag};
     }
 
@@ -569,7 +577,9 @@ public class MainActivity extends Activity {
         if (s == null) return "";
         return s.replace("&lt;", "<").replace("&gt;", ">")
                 .replace("&quot;", "\"").replace("&apos;", "'")
-                .replace("&amp;", "&");
+                .replace("&#39;", "'").replace("&#x27;", "'").replace("&#X27;", "'")
+                .replace("&#34;", "\"").replace("&#x22;", "\"")
+                .replace("&amp;", "&");   // &amp; LAST so &amp;apos; -> &apos; (then a 2nd pass decodes it)
     }
 
     // -------------------------------------------------------- multicast lock
