@@ -467,10 +467,14 @@ public class MainActivity extends Activity {
         log("  -> sent to display: " + title + " - " + artist);
         resolveExec.execute(() -> {
             String cover = resolveCover(title, artist, album);
+            if (cover == null) {   // cold broker / transient miss: one quick retry
+                try { Thread.sleep(2000); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                cover = resolveCover(title, artist, album);
+            }
             if (server != null && key.equals(lastPushedKey)) {   // ignore a stale resolve if the track moved on
                 server.update(title, artist, album, cover == null ? "" : cover);
             }
-            log(cover != null ? "  cover resolved via broker." : "  (broker returned no cover)");
+            log(cover != null ? "  cover resolved via broker." : "  (broker returned no cover, after retry)");
         });
     }
 
@@ -479,7 +483,7 @@ public class MainActivity extends Activity {
         try {
             String body = "{\"title\":\"" + jsonEsc(title) + "\",\"artist\":\"" + jsonEsc(artist)
                     + "\",\"album\":\"" + jsonEsc(album) + "\"}";
-            String json = httpPostJson(BROKER + "/resolve", body, 15000);
+            String json = httpPostJson(BROKER + "/resolve", body, 25000);   // cold lookups can take a few seconds
             String cover = between(json, "\"cover\":\"", "\"");
             if (cover == null) return null;              // {"cover":null} or absent
             return cover.replace("\\/", "/");
