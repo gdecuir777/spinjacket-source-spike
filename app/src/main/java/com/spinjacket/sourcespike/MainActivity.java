@@ -20,6 +20,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -67,6 +68,7 @@ import java.util.concurrent.TimeUnit;
  */
 public class MainActivity extends Activity {
 
+    private FrameLayout root;
     private TextView logView;
     private ScrollView rootScroll;
     private ImageView coverView;
@@ -98,6 +100,11 @@ public class MainActivity extends Activity {
     private volatile String lastTrackKey = "";
     private volatile String lastPushedKey = "";   // last track actually DELIVERED to the display (self-heal)
     private final ExecutorService resolveExec = Executors.newSingleThreadExecutor();
+
+    // AUTO source: follow whichever discovered zone is playing (like the PC app's auto_source).
+    private volatile boolean autoMode = false;
+    private volatile String autoActiveIp = null;                 // zone auto currently follows
+    private final Map<String, String> protoByIp = new java.util.concurrent.ConcurrentHashMap<>(); // ip -> "sonos"/"bluos"
     private int consecFail = 0;
     private final Map<String, String> roomNames = new LinkedHashMap<>();
     private final SimpleDateFormat clock = new SimpleDateFormat("HH:mm:ss", Locale.US);
@@ -109,6 +116,7 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
+        root = findViewById(R.id.root);
         logView = findViewById(R.id.log);
         rootScroll = findViewById(R.id.rootScroll);
         coverView = findViewById(R.id.cover);
@@ -153,7 +161,8 @@ public class MainActivity extends Activity {
         });
     }
 
-    /** Swap the whole screen to the full-screen web display (the real jacket). */
+    /** Layer the full-screen web display OVER the picker. No Activity recreate, so the
+     *  display server AND the on-screen log survive switching speakers. */
     private void showDisplay() {
         if (server == null || server.getPort() < 0) {
             log("Display server not ready yet; try again in a second.");
@@ -168,13 +177,17 @@ public class MainActivity extends Activity {
                 s.setMediaPlaybackRequiresUserGesture(false);
                 web.setWebViewClient(new WebViewClient());
                 web.setBackgroundColor(0xFF000000);
+                root.addView(web, new FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
             }
-            setContentView(web);
+            rootScroll.setVisibility(View.GONE);
+            web.setVisibility(View.VISIBLE);
+            web.bringToFront();
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             hideSystemUi();
             displaying = true;
             web.loadUrl("http://127.0.0.1:" + server.getPort() + "/localtv");
-            log("Showing full-screen display (web engine). Press Back to return to the speaker list.");
+            log("Showing full-screen display. Press Back to return to the speaker list.");
         });
     }
 
@@ -193,7 +206,12 @@ public class MainActivity extends Activity {
         if (displaying) {
             displaying = false;
             stopPolling();
-            recreate();   // full re-init: old activity's onDestroy stops the server, onCreate starts fresh
+            ui.post(() -> {
+                if (web != null) web.setVisibility(View.GONE);
+                rootScroll.setVisibility(View.VISIBLE);
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            });
+            log("Stopped reading. Back to the speaker list.");
             return;
         }
         super.onBackPressed();
@@ -233,10 +251,12 @@ public class MainActivity extends Activity {
     /** Kick BOTH discovery paths: BluOS over mDNS (async) + Sonos over SSDP (blocking ~3s). */
     private void discoverAll() {
         synchronized (roomNames) { roomNames.clear(); }
+        protoByIp.clear();
         ui.post(() -> speakerList.removeAllViews());
         acquireMulticast();                 // held for the whole window (SSDP + mDNS)
         startBluosDiscovery();              // BluOS via mDNS (_musc._tcp), async
         discoverSonosScan();                // Sonos via SSDP, blocks ~3s
+        startAuto();                        // auto-follow whichever zone is playing (manual tap locks to one)
         ui.postDelayed(() -> {
             stopBluosDiscovery();
             releaseMulticast();
@@ -253,6 +273,7 @@ public class MainActivity extends Activity {
             if (roomNames.containsKey(ip)) return;
             roomNames.put(ip, name);
         }
+        protoByIp.put(ip, kind.toLowerCase(Locale.US).contains("blu") ? "bluos" : "sonos");
         log("  found (" + kind + "): " + name + "  (" + ip + ")");
         addSpeakerButton(ip, name);
     }
@@ -375,19 +396,115 @@ public class MainActivity extends Activity {
 
     // --------------------------------------------------------------- polling
     private void readSpeaker(String ip, String room) {
+        autoMode = false;   // manual pick LOCKS to this one zone (overrides auto-follow)
         currentIp = ip;
         proto = null;
         consecFail = 0;
         lastTrackKey = "";
+        lastPushedKey = "";
+        if (server != null) server.update("", "", "", "");   // clear to the logo until the new speaker's song loads
         log("Reading " + room + " (" + ip + ") every 4s ...");
         startPolling();
-        showDisplay();   // swap to the full-screen jacket; the read loop feeds it
+        showDisplay();   // layer the full-screen jacket over the picker; the read loop feeds it
+    }
+
+    /** Begin auto-follow: show the display and let the poller track whichever zone is playing. */
+    private void startAuto() {
+        autoMode = true;
+        autoActiveIp = null;
+        currentIp = null;
+        lastTrackKey = "";
+        lastPushedKey = "";
+        if (server != null) server.update("", "", "", "");
+        log("Auto mode: following whichever Sonos/BluOS zone is playing. Tap a speaker to lock to one.");
+        startPolling();
+        showDisplay();
+    }
+
+    /** One poll tick: auto-follow the active zone, or (after a manual pick) read the locked one. */
+    private void tick() {
+        if (autoMode) autoTick();
+        else readNowPlaying();
+    }
+
+    /** AUTO: keep following the committed zone while it plays; when it idles, re-scan all
+     *  discovered zones and follow the first one that's playing (like the PC app's auto_source). */
+    private void autoTick() {
+        // 1. committed zone still playing? keep showing it (1 probe, cheap)
+        if (autoActiveIp != null) {
+            String[] p = probe(autoActiveIp);
+            if (p != null && isPlaying(p[0], p[1]) && !(p[2].isEmpty() && p[3].isEmpty())) {
+                feed(autoActiveIp, p);
+                return;
+            }
+        }
+        // 2. re-scan every discovered zone for the first that is playing
+        java.util.List<String> ips;
+        synchronized (roomNames) { ips = new java.util.ArrayList<>(roomNames.keySet()); }
+        for (String ip : ips) {
+            String[] p = probe(ip);
+            if (p != null && isPlaying(p[0], p[1]) && !(p[2].isEmpty() && p[3].isEmpty())) {
+                if (!ip.equals(autoActiveIp)) {
+                    autoActiveIp = ip; lastTrackKey = ""; lastPushedKey = "";
+                    log("Auto: now following " + roomFor(ip) + " (" + p[0] + ")");
+                }
+                feed(ip, p);
+                return;
+            }
+        }
+        // 3. nothing playing anywhere -> idle logo
+        if (autoActiveIp != null) { autoActiveIp = null; log("Auto: nothing playing; waiting..."); }
+        if (server != null) server.update("", "", "", "");
+    }
+
+    /** Probe a zone for play-state + track. Returns {proto, state, title, artist, album} or null. */
+    private String[] probe(String ip) {
+        String kp = protoByIp.get(ip);
+        boolean tryS = !"bluos".equals(kp), tryB = !"sonos".equals(kp);
+        if (tryS) {
+            try {
+                String state = sonosTransportState(ip);
+                String[] np = sonosNowPlaying(ip);
+                return new String[]{"sonos", state, np[0], np[1], np[2]};
+            } catch (Exception se) { if (!tryB) return null; }
+        }
+        try {
+            String xml = httpGet("http://" + ip + ":11000/Status", 3500);
+            String state = orEmpty(between(xml, "<state>", "</state>")).trim();
+            String title = orEmpty(between(xml, "<name>", "</name>"));
+            if (title.isEmpty()) title = orEmpty(between(xml, "<title1>", "</title1>"));
+            String artist = orEmpty(between(xml, "<artist>", "</artist>"));
+            if (artist.isEmpty()) artist = orEmpty(between(xml, "<title2>", "</title2>"));
+            String album = orEmpty(between(xml, "<album>", "</album>"));
+            if (album.isEmpty()) album = orEmpty(between(xml, "<title3>", "</title3>"));
+            return new String[]{"bluos", state, unescapeXml(title).trim(), unescapeXml(artist).trim(), unescapeXml(album).trim()};
+        } catch (Exception be) { return null; }
+    }
+
+    private boolean isPlaying(String proto, String state) {
+        if (state == null) return false;
+        if ("sonos".equals(proto)) return state.equals("PLAYING");
+        String s = state.toLowerCase(Locale.US);   // BluOS: play / stream = playing
+        return s.equals("play") || s.equals("stream");
+    }
+
+    /** Push a probed zone's track to the display (dedup + resolve via onTrack). p = {proto,state,title,artist,album}. */
+    private void feed(String ip, String[] p) {
+        String title = p[2], artist = p[3], album = p[4];
+        if (title.isEmpty() && artist.isEmpty()) return;
+        String key = title + "\u0001" + artist;
+        if (!key.equals(lastTrackKey)) {
+            lastTrackKey = key;
+            log("[" + roomFor(ip) + "] NOW PLAYING: " + title + "  -  " + artist
+                    + (album.isEmpty() ? "" : "  [" + album + "]"));
+        }
+        onTrack(title, artist, album, key);
     }
 
     private void startPolling() {
         stopPolling();
         poller = Executors.newSingleThreadScheduledExecutor();
-        pollTask = poller.scheduleWithFixedDelay(this::readNowPlaying, 0, 4, TimeUnit.SECONDS);
+        pollTask = poller.scheduleWithFixedDelay(this::tick, 0, 4, TimeUnit.SECONDS);
     }
 
     private void stopPolling() {

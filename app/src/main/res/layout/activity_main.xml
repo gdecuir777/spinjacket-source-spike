@@ -1,102 +1,112 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
-    android:id="@+id/rootScroll"
+<!-- Root is a FrameLayout so the full-screen web display can LAYER over the picker
+     (shown/hidden), instead of recreating the Activity on Back. That keeps the display
+     server and the on-screen log alive across source switches. -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#0b0f17"
-    android:fillViewport="true"
-    android:padding="16dp">
+    android:background="#0b0f17">
 
-    <LinearLayout
+    <ScrollView
+        android:id="@+id/rootScroll"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="vertical">
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="SpinJacket - Source Spike (Sonos / BluOS)"
-            android:textColor="#4fd1c5"
-            android:textStyle="bold"
-            android:textSize="18sp"
-            android:paddingBottom="8dp"/>
+        android:layout_height="match_parent"
+        android:fillViewport="true"
+        android:padding="16dp">
 
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:orientation="horizontal">
+            android:orientation="vertical">
 
-            <Button
-                android:id="@+id/btnDiscover"
-                android:layout_width="0dp"
+            <TextView
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="Discover"/>
+                android:text="SpinJacket - Source Spike (Sonos / BluOS)"
+                android:textColor="#4fd1c5"
+                android:textStyle="bold"
+                android:textSize="18sp"
+                android:paddingBottom="8dp"/>
 
-            <Button
-                android:id="@+id/btnStop"
-                android:layout_width="0dp"
+            <LinearLayout
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="Stop"/>
+                android:orientation="horizontal">
 
-            <Button
-                android:id="@+id/btnCopy"
-                android:layout_width="0dp"
+                <Button
+                    android:id="@+id/btnDiscover"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Discover"/>
+
+                <Button
+                    android:id="@+id/btnStop"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Stop"/>
+
+                <Button
+                    android:id="@+id/btnCopy"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Copy Log"/>
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/speakerList"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="Copy Log"/>
+                android:orientation="vertical"
+                android:paddingTop="4dp"/>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:paddingTop="8dp">
+
+                <EditText
+                    android:id="@+id/ipField"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:hint="Or type a speaker IP (e.g. 192.168.1.50)"
+                    android:textColorHint="#64748b"
+                    android:textColor="#e2e8f0"
+                    android:inputType="text"
+                    android:imeOptions="actionDone"
+                    android:maxLines="1"/>
+
+                <Button
+                    android:id="@+id/btnReadIp"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Read IP"/>
+            </LinearLayout>
+
+            <ImageView
+                android:id="@+id/cover"
+                android:layout_width="120dp"
+                android:layout_height="120dp"
+                android:paddingTop="8dp"
+                android:paddingBottom="8dp"
+                android:adjustViewBounds="true"
+                android:scaleType="fitStart"/>
+
+            <TextView
+                android:id="@+id/log"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:paddingTop="4dp"
+                android:fontFamily="monospace"
+                android:textColor="#cbd5e1"
+                android:textSize="12sp"
+                android:textIsSelectable="true"/>
         </LinearLayout>
+    </ScrollView>
 
-        <LinearLayout
-            android:id="@+id/speakerList"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:paddingTop="4dp"/>
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="horizontal"
-            android:paddingTop="8dp">
-
-            <EditText
-                android:id="@+id/ipField"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:hint="Or type a speaker IP (e.g. 192.168.1.50)"
-                android:textColorHint="#64748b"
-                android:textColor="#e2e8f0"
-                android:inputType="text"
-                android:imeOptions="actionDone"
-                android:maxLines="1"/>
-
-            <Button
-                android:id="@+id/btnReadIp"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="Read IP"/>
-        </LinearLayout>
-
-        <ImageView
-            android:id="@+id/cover"
-            android:layout_width="120dp"
-            android:layout_height="120dp"
-            android:paddingTop="8dp"
-            android:paddingBottom="8dp"
-            android:adjustViewBounds="true"
-            android:scaleType="fitStart"/>
-
-        <TextView
-            android:id="@+id/log"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:paddingTop="4dp"
-            android:fontFamily="monospace"
-            android:textColor="#cbd5e1"
-            android:textSize="12sp"
-            android:textIsSelectable="true"/>
-    </LinearLayout>
-</ScrollView>
+</FrameLayout>
