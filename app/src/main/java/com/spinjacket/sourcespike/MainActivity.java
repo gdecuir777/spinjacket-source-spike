@@ -481,14 +481,46 @@ public class MainActivity extends Activity {
     /** POST title/artist/album to the broker /resolve endpoint; return the cover URL or null. */
     private String resolveCover(String title, String artist, String album) {
         try {
-            String body = "{\"title\":\"" + jsonEsc(title) + "\",\"artist\":\"" + jsonEsc(artist)
-                    + "\",\"album\":\"" + jsonEsc(album) + "\"}";
-            String json = httpPostJson(BROKER + "/resolve", body, 25000);   // cold lookups can take a few seconds
+            // HYBRID: fetch iTunes on THIS device's network (fast - ~0.5s on residential
+            // internet, vs 5-30s when the broker's Cloudflare server tries to reach the
+            // music APIs). Hand the raw results to the broker, which honors owner pins first
+            // then runs its verified Apple selection on them. ~1s end to end.
+            String apple = fetchItunesResultsJson(title, artist);
+            String body;
+            if (apple != null) {
+                body = "{\"title\":\"" + jsonEsc(title) + "\",\"artist\":\"" + jsonEsc(artist)
+                        + "\",\"album\":\"" + jsonEsc(album) + "\",\"appleResults\":" + apple + "}";
+            } else {
+                // iTunes unreachable/empty: let the broker fall back to its own chain.
+                body = "{\"title\":\"" + jsonEsc(title) + "\",\"artist\":\"" + jsonEsc(artist)
+                        + "\",\"album\":\"" + jsonEsc(album) + "\"}";
+            }
+            String json = httpPostJson(BROKER + "/resolve", body, 25000);
             String cover = between(json, "\"cover\":\"", "\"");
             if (cover == null) return null;              // {"cover":null} or absent
             return cover.replace("\\/", "/");
         } catch (Exception e) {
             log("  resolve error: " + e);
+            return null;
+        }
+    }
+
+    /** Fetch iTunes Search on the device's own network and return the raw `results` JSON
+     *  array (to pass to the broker as appleResults), or null if unreachable/empty. */
+    private String fetchItunesResultsJson(String title, String artist) {
+        try {
+            String term = URLEncoder.encode((artist + " " + title).trim(), "UTF-8");
+            String json = httpGet("https://itunes.apple.com/search?term=" + term
+                    + "&entity=song&limit=25&country=us", 8000);
+            int i = json.indexOf("\"results\":");
+            if (i < 0) return null;
+            int start = json.indexOf('[', i);
+            int end = json.lastIndexOf(']');
+            if (start < 0 || end < start) return null;
+            String arr = json.substring(start, end + 1);
+            if (arr.length() < 3) return null;           // "[]" -> no results, use the broker chain
+            return arr;
+        } catch (Exception e) {
             return null;
         }
     }
