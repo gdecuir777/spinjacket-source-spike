@@ -110,6 +110,7 @@ public class MainActivity extends Activity {
     private volatile String proto = null;     // "sonos" | "bluos" | null (unknown yet)
     private volatile String lastTrackKey = "";
     private volatile String lastPushedKey = "";   // last track actually DELIVERED to the display (self-heal)
+    private volatile String lastTitle = "", lastArtist = "", lastAlbum = "", lastCover = "";   // for the live look-refresh
     private final ExecutorService resolveExec = Executors.newSingleThreadExecutor();
 
     // AUTO source: follow whichever discovered zone is playing (like the PC app's auto_source).
@@ -622,6 +623,15 @@ public class MainActivity extends Activity {
         stopPolling();
         poller = Executors.newSingleThreadScheduledExecutor();
         pollTask = poller.scheduleWithFixedDelay(this::tick, 0, 4, TimeUnit.SECONDS);
+        poller.scheduleWithFixedDelay(this::lookTick, 20, 20, TimeUnit.SECONDS);
+    }
+
+    /** Re-pull the broker-composed look so settings changes apply live (no song change
+     *  needed). Runs off the poller thread so a slow POST never stalls the reader. */
+    private void lookTick() {
+        if (token.isEmpty() || server == null) return;
+        final String t = lastTitle, a = lastArtist, al = lastAlbum, cv = lastCover;
+        resolveExec.execute(() -> refreshLook(t, a, al, cv));
     }
 
     private void stopPolling() {
@@ -707,6 +717,7 @@ public class MainActivity extends Activity {
             }
             if (server != null && key.equals(lastPushedKey)) {   // ignore a stale resolve if the track moved on
                 server.update(title, artist, album, cover == null ? "" : cover);
+                lastTitle = title; lastArtist = artist; lastAlbum = album; lastCover = (cover == null ? "" : cover);
                 // Pull the owner's composed look from the broker (tier-gated + assets) and
                 // merge it over the live now-playing. Only when bound to an account.
                 if (!token.isEmpty()) refreshLook(title, artist, album, cover == null ? "" : cover);

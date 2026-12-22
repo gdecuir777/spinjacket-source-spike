@@ -152,19 +152,24 @@ public class DisplayServer {
      *  engine handles by falling back (gradient / embedded default logo). */
     private void proxyAsset(Socket c, String query) throws Exception {
         String name = param(query, "name");
-        String kind = null;
-        if (name.equals("logo")) kind = "logo";
-        else if (name.equals("cover")) kind = "cover";
-        else if (name.equals("scene")) kind = "scene:" + udec(param(query, "s"));
-        // vinyl / bokeh / slide etc. are not provided in step 1
-        if (kind == null || token.isEmpty() || brokerBase.isEmpty()) {
+        String url = null;
+        if (name.equals("vinyl") || name.equals("bokeh") || name.equals("spotify")) {
+            // Shared static engine assets (same for every venue) - no token needed.
+            if (!brokerBase.isEmpty()) url = brokerBase + "/static-asset?name=" + URLEncoder.encode(name, "UTF-8");
+        } else if (!token.isEmpty() && !brokerBase.isEmpty()) {
+            // Owner assets, pulled from this license's R2 via the pairing token.
+            String kind = null;
+            if (name.equals("logo")) kind = "logo";
+            else if (name.equals("cover")) kind = "cover";
+            else if (name.equals("scene")) kind = "scene:" + udec(param(query, "s"));
+            if (kind != null) url = brokerBase + "/display/asset?token=" + URLEncoder.encode(token, "UTF-8") + "&kind=" + URLEncoder.encode(kind, "UTF-8");
+        }
+        if (url == null) {
             writeResponse(c, 404, "text/plain; charset=utf-8", "not found".getBytes(StandardCharsets.UTF_8));
             return;
         }
         HttpURLConnection conn = null;
         try {
-            String url = brokerBase + "/display/asset?token=" + URLEncoder.encode(token, "UTF-8")
-                    + "&kind=" + URLEncoder.encode(kind, "UTF-8");
             conn = (HttpURLConnection) new URL(url).openConnection();
             conn.setConnectTimeout(8000);
             conn.setReadTimeout(8000);
@@ -175,7 +180,7 @@ public class DisplayServer {
                 return;
             }
             String ct = conn.getContentType();
-            if (ct == null || ct.isEmpty()) ct = "image/jpeg";
+            if (ct == null || ct.isEmpty()) ct = "image/png";
             byte[] body;
             try (InputStream in = conn.getInputStream()) { body = readAll(in); }
             writeResponse(c, 200, ct, body);
