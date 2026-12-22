@@ -623,7 +623,7 @@ public class MainActivity extends Activity {
         stopPolling();
         poller = Executors.newSingleThreadScheduledExecutor();
         pollTask = poller.scheduleWithFixedDelay(this::tick, 0, 4, TimeUnit.SECONDS);
-        poller.scheduleWithFixedDelay(this::lookTick, 20, 20, TimeUnit.SECONDS);
+        poller.scheduleWithFixedDelay(this::lookTick, 8, 8, TimeUnit.SECONDS);
     }
 
     /** Re-pull the broker-composed look so settings changes apply live (no song change
