@@ -135,6 +135,7 @@ public class MainActivity extends Activity {
     private volatile String zonePromptSig = "";        // sorted playing IPs when last raised/dismissed
     private volatile String lastZonesJson = "[]";      // zones snapshot (for the broker + local surfaces)
     private volatile String pendingZoneTarget = null;  // a surface's answer: an ip to follow, or "__keep__"
+    private volatile String userChosenIp = null;       // zone the owner explicitly chose: follow it, ignore priority
     private int consecFail = 0;
     private final Map<String, String> roomNames = new LinkedHashMap<>();
     private final SimpleDateFormat clock = new SimpleDateFormat("HH:mm:ss", Locale.US);
@@ -314,12 +315,17 @@ public class MainActivity extends Activity {
                 s.setMediaPlaybackRequiresUserGesture(false);
                 web.setWebViewClient(new WebViewClient());
                 web.setBackgroundColor(0xFF000000);
+                // Fire TV: the WebView must be focusable + hold focus, or D-pad key events never
+                // reach the page (so the zone-prompt chooser can't be navigated with the remote).
+                web.setFocusable(true);
+                web.setFocusableInTouchMode(true);
                 root.addView(web, new FrameLayout.LayoutParams(
                         FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
             }
             rootScroll.setVisibility(View.GONE);
             web.setVisibility(View.VISIBLE);
             web.bringToFront();
+            web.requestFocus();   // give the Fire TV remote's D-pad to the page
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             hideSystemUi();
             displaying = true;
@@ -573,8 +579,10 @@ public class MainActivity extends Activity {
             pendingZoneTarget = null;
             if (!"__keep__".equals(ans) && roomNames.containsKey(ans)) {
                 autoActiveIp = ans; lastTrackKey = ""; lastPushedKey = ""; autoIdleSince = 0;
+                userChosenIp = ans;   // lock to the owner's explicit choice (switch only via the prompt, like the PC)
                 log("Zone: switched to " + roomFor(ans) + " by request");
             } else {
+                userChosenIp = autoActiveIp;   // "keep current" also locks the current zone
                 log("Zone: keeping " + (autoActiveIp == null ? "current" : roomFor(autoActiveIp)));
             }
             zonePrompt = false;   // answered; don't re-raise until the playing set changes
@@ -607,6 +615,25 @@ public class MainActivity extends Activity {
             publishZones(playing);
             if (server != null) server.update("", "", "", "");
             return;
+        }
+
+        // 2b. Explicit user choice (prompt answer): follow that zone regardless of priority, so a
+        //     higher-priority room can't override what the owner picked. Released only when the chosen
+        //     zone stops (after grace) or the owner answers the prompt again. (PC _auto_sonos_ip)
+        if (userChosenIp != null) {
+            String[] ucp = null;
+            for (String[] e : playing) if (e[0].equals(userChosenIp)) { ucp = e; break; }
+            if (ucp != null) {
+                if (!userChosenIp.equals(autoActiveIp)) { autoActiveIp = userChosenIp; lastTrackKey = ""; lastPushedKey = ""; }
+                autoIdleSince = 0;
+                feed(userChosenIp, new String[]{ucp[4], "PLAYING", ucp[1], ucp[2], ucp[3]});
+                maybePrompt(playing);
+                return;
+            }
+            long nowU = System.currentTimeMillis();
+            if (autoIdleSince == 0) autoIdleSince = nowU;
+            if ((nowU - autoIdleSince) < AUTO_GRACE_MS) { maybePrompt(playing); return; }
+            userChosenIp = null;   // chosen zone is really gone -> release back to auto selection
         }
 
         // 3. Highest-priority playing zone (lowest source-type rank; ties keep discovery order).
