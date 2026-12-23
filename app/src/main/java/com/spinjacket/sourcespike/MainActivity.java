@@ -368,16 +368,20 @@ public class MainActivity extends Activity {
                 case KeyEvent.KEYCODE_DPAD_RIGHT:
                 case KeyEvent.KEYCODE_DPAD_CENTER:
                 case KeyEvent.KEYCODE_ENTER:
-                case KeyEvent.KEYCODE_BUTTON_A:
-                case KeyEvent.KEYCODE_MENU: {
+                case KeyEvent.KEYCODE_BUTTON_A: {
                     final int code = kc;
                     ui.post(() -> { if (web != null) web.evaluateJavascript(
                             "window.__sjKey&&window.__sjKey(" + code + ")", null); });
-                    // Consume only while a chooser is open, or when a press would open it, so the remote
-                    // keeps its normal behavior on the idle display and never gets stuck.
-                    return menuOpen || kc == KeyEvent.KEYCODE_DPAD_CENTER
-                            || kc == KeyEvent.KEYCODE_ENTER || kc == KeyEvent.KEYCODE_BUTTON_A
-                            || kc == KeyEvent.KEYCODE_MENU;
+                    // Always forward (harmless when the picker is closed), but consume only while it is
+                    // open, so SELECT/arrows keep their normal behavior on the idle display and the exit
+                    // dialog is not hijacked.
+                    return menuOpen;
+                }
+                case KeyEvent.KEYCODE_MENU: {
+                    // MENU opens the on-demand speaker picker (pick any speaker, even idle ones).
+                    ui.post(() -> { if (web != null) web.evaluateJavascript(
+                            "window.__sjKey&&window.__sjKey(" + KeyEvent.KEYCODE_MENU + ")", null); });
+                    return true;
                 }
                 case KeyEvent.KEYCODE_BACK:
                     if (menuOpen) {
