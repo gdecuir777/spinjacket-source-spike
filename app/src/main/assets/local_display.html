@@ -1128,9 +1128,6 @@ var el=document.getElementById('sjzp'),list=document.getElementById('sjzp-list')
 function esc(x){return String(x==null?'':x).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
 function post(a,ex){var b=Object.assign({action:a},ex||{});return fetch('/localtv/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}).catch(function(){});}
 function notify(open){try{if(window.SJHost&&SJHost.onMenuState)SJHost.onMenuState(!!open);}catch(e){}}
-// Temporary on-screen remote-key indicator (confirms the Fire TV remote reaches the page). (GDe 2026-12-23)
-var kd=document.getElementById('sjkd'); if(!kd){ kd=document.createElement('div'); kd.id='sjkd'; kd.style.cssText='position:fixed;left:1.4vmin;bottom:1.4vmin;z-index:2147483647;background:rgba(43,182,230,.92);color:#04121a;font:700 2.1vmin system-ui,Segoe UI,sans-serif;padding:.5vmin 1.3vmin;border-radius:1vmin;display:none;pointer-events:none;'; document.body.appendChild(kd); }
-var _kdt=null; function flashKey(kc){ try{ var nm={19:'UP',20:'DOWN',21:'LEFT',22:'RIGHT',23:'SELECT',66:'SELECT',82:'MENU',4:'BACK'}; kd.textContent='key '+(nm[kc]||kc); kd.style.display='block'; if(_kdt)clearTimeout(_kdt); _kdt=setTimeout(function(){kd.style.display='none';},1100); }catch(e){} }
 function items(){ var a=[].slice.call(el.querySelectorAll('.zr')); var kb=document.getElementById('sjzp-keep'); if(kb)a.push(kb); return a; }
 var selIdx=-1;
 function applySel(){ var it=items(); it.forEach(function(b,i){ if(i===selIdx){ b.classList.add('sel'); try{b.focus();}catch(e){} } else b.classList.remove('sel'); }); }
@@ -1154,7 +1151,7 @@ if(keep){keep.addEventListener('mouseenter',function(){var it=items();selIdx=it.
 document.addEventListener('keydown',function(e){if(!isOn())return;var kc=e.keyCode||e.which||0;var ks='';if(e.key==='ArrowDown'||e.key==='ArrowRight')ks='down';else if(e.key==='ArrowUp'||e.key==='ArrowLeft')ks='up';else if(e.key==='Enter')ks='ok';else if(e.key==='Escape')ks='back';if(nav(kc,ks)){e.preventDefault();e.stopPropagation();}},true);
 window.__sjOpenPicker=function(){var st=curState();if(!st.zones.length)return false;show(st.zones,st.current,false);return true;};
 window.__sjPickerOpen=function(){return isOn();};
-window.__sjKey=function(kc){kc=+kc||0;flashKey(kc);var MENU=82;
+window.__sjKey=function(kc){kc=+kc||0;var MENU=82;
   if(!isOn()){if(kc===MENU){return !!window.__sjOpenPicker();}return false;}
   nav(kc,'');return true;};
 var shown=false;setInterval(function(){var st=window.__sjzoneprompt;if(st&&st.prompt){if(!shown){shown=true;show(st.zones,st.current,true);}}else{if(shown){shown=false;hide();}}},1200);
