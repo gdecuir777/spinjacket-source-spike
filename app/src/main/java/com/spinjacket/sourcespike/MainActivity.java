@@ -14,9 +14,11 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.method.ScrollingMovementMethod;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -134,8 +136,12 @@ public class MainActivity extends Activity {
     private volatile boolean zonePrompt = false;
     private volatile String zonePromptSig = "";        // sorted playing IPs when last raised/dismissed
     private volatile String lastZonesJson = "[]";      // zones snapshot (for the broker + local surfaces)
+    // EVERY discovered zone (not just the ones playing) so a user can pick a specific speaker on
+    // demand, PC-style. Each entry = {ip, playingFlag("1"/"0"), title, artist}. Rebuilt every tick.
+    private volatile java.util.List<String[]> lastAllZones = new java.util.ArrayList<>();
     private volatile String pendingZoneTarget = null;  // a surface's answer: an ip to follow, or "__keep__"
     private volatile String userChosenIp = null;       // zone the owner explicitly chose: follow it, ignore priority
+    private volatile boolean menuOpen = false;          // true while the engine's speaker picker/prompt is showing (JS bridge)
     private int consecFail = 0;
     private final Map<String, String> roomNames = new LinkedHashMap<>();
     private final SimpleDateFormat clock = new SimpleDateFormat("HH:mm:ss", Locale.US);
@@ -319,6 +325,10 @@ public class MainActivity extends Activity {
                 // reach the page (so the zone-prompt chooser can't be navigated with the remote).
                 web.setFocusable(true);
                 web.setFocusableInTouchMode(true);
+                // Bridge so the engine can tell us when its speaker picker/prompt is open. We forward
+                // D-pad keys to the page in dispatchKeyEvent (below) because a Fire TV WebView does not
+                // reliably take D-pad focus, so relying on the page's own key listener alone is not enough.
+                web.addJavascriptInterface(new SJHost(), "SJHost");
                 root.addView(web, new FrameLayout.LayoutParams(
                         FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
             }
@@ -332,6 +342,53 @@ public class MainActivity extends Activity {
             web.loadUrl("http://127.0.0.1:" + server.getPort() + "/localtv");
             log("Showing full-screen display. Press Back to return to the speaker list.");
         });
+    }
+
+    /** JS bridge: the engine calls SJHost.onMenuState(open) when its speaker picker/prompt shows or hides. */
+    private class SJHost {
+        @JavascriptInterface
+        public void onMenuState(boolean open) { menuOpen = open; }
+    }
+
+    /**
+     * Fire TV remote support. A Fire TV WebView does not reliably hold D-pad focus, so the page's own
+     * keydown listener often never fires. We intercept the remote here and forward the raw Android
+     * keycode into the engine (window.__sjKey), which opens / navigates / selects the speaker picker.
+     * SELECT on the idle display opens the picker; while it is open we consume nav keys so the remote
+     * drives the list; BACK closes the picker when open and otherwise falls through to the normal exit.
+     */
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (web != null && displaying && event.getAction() == KeyEvent.ACTION_DOWN) {
+            int kc = event.getKeyCode();
+            switch (kc) {
+                case KeyEvent.KEYCODE_DPAD_UP:
+                case KeyEvent.KEYCODE_DPAD_DOWN:
+                case KeyEvent.KEYCODE_DPAD_LEFT:
+                case KeyEvent.KEYCODE_DPAD_RIGHT:
+                case KeyEvent.KEYCODE_DPAD_CENTER:
+                case KeyEvent.KEYCODE_ENTER:
+                case KeyEvent.KEYCODE_BUTTON_A:
+                case KeyEvent.KEYCODE_MENU: {
+                    final int code = kc;
+                    ui.post(() -> { if (web != null) web.evaluateJavascript(
+                            "window.__sjKey&&window.__sjKey(" + code + ")", null); });
+                    // Consume only while a chooser is open, or when a press would open it, so the remote
+                    // keeps its normal behavior on the idle display and never gets stuck.
+                    return menuOpen || kc == KeyEvent.KEYCODE_DPAD_CENTER
+                            || kc == KeyEvent.KEYCODE_ENTER || kc == KeyEvent.KEYCODE_BUTTON_A
+                            || kc == KeyEvent.KEYCODE_MENU;
+                }
+                case KeyEvent.KEYCODE_BACK:
+                    if (menuOpen) {
+                        ui.post(() -> { if (web != null) web.evaluateJavascript(
+                                "window.__sjKey&&window.__sjKey(" + KeyEvent.KEYCODE_BACK + ")", null); });
+                        return true;   // close the picker; don't exit the display
+                    }
+                    break;             // nothing open -> normal Back (return to speaker list)
+            }
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     private void hideSystemUi() {
@@ -598,15 +655,21 @@ public class MainActivity extends Activity {
         // not-yet-built source (mic/roon/soundtrack/spotify) fall through to full auto-detect,
         // so a stray selection can never blank the screen.
         boolean locked = "sonos".equals(nps) || "bluos".equals(nps);
+        // allZones = EVERY discovered zone with its current now-playing state, so the picker can
+        // list every speaker (PC sonos_scan_zones parity), while `playing` drives the auto-follow.
+        java.util.List<String[]> allZones = new java.util.ArrayList<>();
         for (String ip : ips) {
             String[] p = probe(ip);
-            if (p == null) continue;
+            if (p == null) { allZones.add(new String[]{ip, "0", "", ""}); continue; }
+            boolean isPl = isPlaying(p[0], p[1]) && !(p[2].isEmpty() && p[3].isEmpty());
+            allZones.add(new String[]{ip, isPl ? "1" : "0", p[2], p[3]});
             if (locked && !nps.equals(p[0])) continue;   // source locked to a specific type (PC parity)
-            if (isPlaying(p[0], p[1]) && !(p[2].isEmpty() && p[3].isEmpty())) {
+            if (isPl) {
                 playing.add(new String[]{ip, p[2], p[3], p[4], p[0]});
                 if (ip.equals(autoActiveIp)) curP = p;
             }
         }
+        lastAllZones = allZones;
 
         // 2. Nothing playing anywhere -> idle.
         if (playing.isEmpty()) {
@@ -715,15 +778,19 @@ public class MainActivity extends Activity {
 
     /** Build the zones snapshot and hand it to the local display server (TV prompt) + stash for the broker. */
     private void publishZones(java.util.List<String[]> playing) {
+        // Publish EVERY discovered zone (from lastAllZones), each flagged playing/idle with its
+        // current track, so the picker surfaces (TV, phone, portal) can show every speaker and what
+        // it is playing. `playing` is unused here now; auto-follow already consumed it.
+        java.util.List<String[]> all = lastAllZones;
         StringBuilder sb = new StringBuilder("[");
-        for (int i = 0; i < playing.size(); i++) {
-            String[] e = playing.get(i);
+        for (int i = 0; i < all.size(); i++) {
+            String[] e = all.get(i);   // {ip, "1"/"0", title, artist}
             if (i > 0) sb.append(',');
             sb.append("{\"ip\":\"").append(jsonEsc(e[0])).append("\",")
               .append("\"name\":\"").append(jsonEsc(roomFor(e[0]))).append("\",")
-              .append("\"playing\":true,")
-              .append("\"title\":\"").append(jsonEsc(e[1])).append("\",")
-              .append("\"artist\":\"").append(jsonEsc(e[2])).append("\"}");
+              .append("\"playing\":").append("1".equals(e[1]) ? "true" : "false").append(',')
+              .append("\"title\":\"").append(jsonEsc(e[2])).append("\",")
+              .append("\"artist\":\"").append(jsonEsc(e[3])).append("\"}");
         }
         sb.append(']');
         lastZonesJson = sb.toString();
