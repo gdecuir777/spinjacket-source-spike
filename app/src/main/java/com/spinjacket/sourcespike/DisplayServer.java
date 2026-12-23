@@ -75,6 +75,7 @@ public class DisplayServer {
     // (the title colour, so it follows album theming). Read from the broker-composed payload.
     private volatile boolean composedEq = false;
     private volatile String composedEqColor = "#048a9b";
+    private volatile String composedBpm = "110";   // track tempo (from the broker/Deezer) so the EQ pulses to the beat
 
     // Sonos-style zone prompt (set by MainActivity.autoTick): the discovered zones that are
     // playing, whether to ASK which to follow, and the one currently followed. Injected into
@@ -118,6 +119,7 @@ public class DisplayServer {
         this.composedEq         = payloadJson != null && payloadJson.contains("\"equalizer\":true");
         String _tc = jsonStr(payloadJson, "title_color");
         this.composedEqColor    = (_tc == null || _tc.isEmpty()) ? "#048a9b" : _tc;
+        this.composedBpm        = npNum(payloadJson, "bpm", "110");
         this.rev++;
     }
 
@@ -262,7 +264,7 @@ public class DisplayServer {
         // no audio analyzer, so drive it by play-state - animate (busy) whenever the EQ is enabled and
         // music is playing. Emitted in EVERY branch so it doesn't flicker between revision bumps.
         boolean eqOn = composedEq && !fallback;
-        String eqFields = "\"on\":" + eqOn + ",\"busy\":" + eqOn + ",\"color\":\"" + esc(composedEqColor) + "\",";
+        String eqFields = "\"on\":" + eqOn + ",\"busy\":" + eqOn + ",\"color\":\"" + esc(composedEqColor) + "\",\"bpm\":" + composedBpm + ",";
         boolean changed = !String.valueOf(r).equals(since);
         if (!changed) {
             return "{\"build\":\"local\"," + eqFields + "\"changed\":false,\"revision\":\"" + r + "\"}";
