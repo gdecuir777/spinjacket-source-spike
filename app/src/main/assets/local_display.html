@@ -368,12 +368,13 @@
     var started=false;
     function start(){
       if(started) return; started=true;
-      var W=host.clientWidth||window.innerWidth, H=host.clientHeight||window.innerHeight;
+      var W=imgEl.offsetWidth||host.clientWidth||window.innerWidth, H=imgEl.offsetHeight||host.clientHeight||window.innerHeight;
+      var _ax=imgEl.offsetLeft||0, _ay=imgEl.offsetTop||0;   // confine tiles to the JACKET box, not the whole screen
       var iw=im.naturalWidth||W, ih=im.naturalHeight||H;
       var scale=Math.max(W/iw, H/ih);          // object-fit:cover math, to match the <img>
       var cw=iw*scale, ch=ih*scale, ox=(cw-W)/2, oy=(ch-H)/2;
       var layer=document.createElement('div');
-      layer.style.cssText='position:absolute;inset:0;z-index:12;overflow:hidden;pointer-events:none;';
+      layer.style.cssText='position:absolute;left:'+_ax+'px;top:'+_ay+'px;width:'+W+'px;height:'+H+'px;z-index:12;overflow:hidden;pointer-events:none;';
       host.appendChild(layer);
       var cols, rows;
       if(kind==='bars_v'){ cols=12; rows=1; }

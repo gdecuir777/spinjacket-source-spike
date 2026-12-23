@@ -59,6 +59,13 @@ public class DisplayServer {
     // Pairing token + broker base, for proxying owner assets (logo/scene) from R2.
     private volatile String brokerBase = "";
     private volatile String token = "";
+    // Carried through from the broker-composed now_playing so the live splice does NOT
+    // erase them: art_mode selects Artist/Rotate/Spotlight, artist_image_urls feeds them,
+    // rotate_secs times the rotation. (The stick used to hardcode art_mode="album" and drop
+    // the artist urls, so artist modes never showed on the standalone - fixed 2026-12-22.)
+    private volatile String composedArtMode = "album";
+    private volatile String composedArtistUrls = "[]";
+    private volatile String composedRotateSecs = "10";
 
     public DisplayServer(String html, Log log) {
         this.html = html != null ? html : "<html><body>no engine</body></html>";
@@ -72,7 +79,13 @@ public class DisplayServer {
 
     /** Set the broker-composed look payload (JSON object string). Bumps rev so the
      *  engine re-renders on its next poll. */
-    public void setComposed(String payloadJson) { this.composed = payloadJson; this.rev++; }
+    public void setComposed(String payloadJson) {
+        this.composed = payloadJson;
+        this.composedArtMode    = npStr(payloadJson, "art_mode", "album");
+        this.composedArtistUrls = npArr(payloadJson, "artist_image_urls");
+        this.composedRotateSecs = npNum(payloadJson, "rotate_secs", "10");
+        this.rev++;
+    }
 
     public synchronized void start() throws Exception {
         if (running) return;
@@ -233,8 +246,49 @@ public class DisplayServer {
                 "\"artist\":\"" + esc(artist) + "\"," +
                 "\"album\":\"" + esc(album) + "\"," +
                 "\"art_url\":\"" + esc(artUrl) + "\"," +
-                "\"art_mode\":\"album\"," +
+                "\"art_mode\":\"" + esc(composedArtMode) + "\"," +
+                "\"artist_image_urls\":" + composedArtistUrls + "," +
+                "\"rotate_secs\":" + composedRotateSecs + "," +
                 "\"is_spotify\":false}";
+    }
+
+    // --- Pull fields out of the broker-composed now_playing block (no nested braces). ---
+    private static String npSeg(String payload) {
+        if (payload == null) return "";
+        int i = payload.indexOf("\"now_playing\":{");
+        if (i < 0) return "";
+        int e = payload.indexOf("}", i);
+        return (e > i) ? payload.substring(i, e) : payload.substring(i);
+    }
+    private static String npStr(String payload, String key, String dflt) {
+        String seg = npSeg(payload);
+        String pat = "\"" + key + "\":\"";
+        int k = seg.indexOf(pat);
+        if (k < 0) return dflt;
+        int st = k + pat.length();
+        int e = seg.indexOf("\"", st);
+        return (e > st) ? seg.substring(st, e) : dflt;
+    }
+    private static String npArr(String payload, String key) {
+        String seg = npSeg(payload);
+        String pat = "\"" + key + "\":[";
+        int k = seg.indexOf(pat);
+        if (k < 0) return "[]";
+        int st = k + pat.length() - 1;   // at the '['
+        int e = seg.indexOf("]", st);
+        return (e > st) ? seg.substring(st, e + 1) : "[]";
+    }
+    private static String npNum(String payload, String key, String dflt) {
+        String seg = npSeg(payload);
+        String pat = "\"" + key + "\":";
+        int k = seg.indexOf(pat);
+        if (k < 0) return dflt;
+        int st = k + pat.length();
+        while (st < seg.length() && (seg.charAt(st)==' '||seg.charAt(st)=='\t')) st++;
+        int e = st;
+        while (e < seg.length() && "-0123456789.".indexOf(seg.charAt(e)) >= 0) e++;
+        String v = seg.substring(st, e).trim();
+        return v.isEmpty() ? dflt : v;
     }
 
     private void writeResponse(Socket c, int code, String contentType, byte[] body) throws Exception {
