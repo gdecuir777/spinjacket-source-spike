@@ -664,9 +664,9 @@ public class MainActivity extends Activity {
         java.util.List<String[]> allZones = new java.util.ArrayList<>();
         for (String ip : ips) {
             String[] p = probe(ip);
-            if (p == null) { allZones.add(new String[]{ip, "0", "", ""}); continue; }
+            if (p == null) { String pr0 = protoByIp.get(ip); allZones.add(new String[]{ip, "0", "", "", pr0 == null ? "" : pr0}); continue; }
             boolean isPl = isPlaying(p[0], p[1]) && !(p[2].isEmpty() && p[3].isEmpty());
-            allZones.add(new String[]{ip, isPl ? "1" : "0", p[2], p[3]});
+            allZones.add(new String[]{ip, isPl ? "1" : "0", p[2], p[3], p[0]});   // p[0] = proto ("sonos"/"bluos")
             if (locked && !nps.equals(p[0])) continue;   // source locked to a specific type (PC parity)
             if (isPl) {
                 playing.add(new String[]{ip, p[2], p[3], p[4], p[0]});
@@ -788,13 +788,14 @@ public class MainActivity extends Activity {
         java.util.List<String[]> all = lastAllZones;
         StringBuilder sb = new StringBuilder("[");
         for (int i = 0; i < all.size(); i++) {
-            String[] e = all.get(i);   // {ip, "1"/"0", title, artist}
+            String[] e = all.get(i);   // {ip, "1"/"0", title, artist, proto}
             if (i > 0) sb.append(',');
             sb.append("{\"ip\":\"").append(jsonEsc(e[0])).append("\",")
               .append("\"name\":\"").append(jsonEsc(roomFor(e[0]))).append("\",")
               .append("\"playing\":").append("1".equals(e[1]) ? "true" : "false").append(',')
               .append("\"title\":\"").append(jsonEsc(e[2])).append("\",")
-              .append("\"artist\":\"").append(jsonEsc(e[3])).append("\"}");
+              .append("\"artist\":\"").append(jsonEsc(e[3])).append("\",")
+              .append("\"proto\":\"").append(jsonEsc(e.length > 4 ? e[4] : "")).append("\"}");
         }
         sb.append(']');
         lastZonesJson = sb.toString();
