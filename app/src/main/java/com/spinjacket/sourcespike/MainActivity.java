@@ -125,6 +125,9 @@ public class MainActivity extends Activity {
     // Mirrors the PC app's auto_source_order + sticky priority: keep the source we follow while it
     // plays, let only a HIGHER-priority source type preempt, and ride out a gap with a grace window.
     private volatile String[] autoSourceOrder = {"soundtrack", "sonos", "bluos", "roon", "spotify"};
+    // now_playing_source (PC parity): "auto" (detect, sticky priority across types) or a specific
+    // type ("sonos"/"bluos") to follow only that. Read from the broker-composed payload.
+    private volatile String nowPlayingSource = "auto";
     private volatile long autoIdleSince = 0L;          // when the followed zone went quiet (grace timer)
     private static final long AUTO_GRACE_MS = 13000L;  // ride out a song gap before dropping (PC: 13s)
     // Sonos-style zone prompt: follow ONE zone; ASK (never auto-switch) when another room also plays.
@@ -582,9 +585,13 @@ public class MainActivity extends Activity {
         synchronized (roomNames) { ips = new java.util.ArrayList<>(roomNames.keySet()); }
         java.util.List<String[]> playing = new java.util.ArrayList<>();
         String[] curP = null;
+        String nps = nowPlayingSource;
+        boolean locked = (nps != null && !nps.isEmpty() && !"auto".equals(nps));
         for (String ip : ips) {
             String[] p = probe(ip);
-            if (p != null && isPlaying(p[0], p[1]) && !(p[2].isEmpty() && p[3].isEmpty())) {
+            if (p == null) continue;
+            if (locked && !nps.equals(p[0])) continue;   // source locked to a specific type (PC parity)
+            if (isPlaying(p[0], p[1]) && !(p[2].isEmpty() && p[3].isEmpty())) {
                 playing.add(new String[]{ip, p[2], p[3], p[4], p[0]});
                 if (ip.equals(autoActiveIp)) curP = p;
             }
@@ -1079,6 +1086,16 @@ public class MainActivity extends Activity {
             }
             if (!out.isEmpty()) autoSourceOrder = out.toArray(new String[0]);
         } catch (Exception e) { /* keep current order */ }
+        // now_playing_source: "auto" | "sonos" | "bluos" (PC parity source lock).
+        try {
+            int k = payload.indexOf("\"now_playing_source\"");
+            if (k >= 0) {
+                int colon = payload.indexOf(':', k);
+                int q1 = (colon < 0) ? -1 : payload.indexOf('"', colon + 1);
+                int q2 = (q1 < 0) ? -1 : payload.indexOf('"', q1 + 1);
+                if (q1 >= 0 && q2 > q1) { String v = payload.substring(q1 + 1, q2).trim(); if (!v.isEmpty()) nowPlayingSource = v; }
+            }
+        } catch (Exception e) { /* keep current */ }
     }
 
     /** POST now-playing to the broker /display/local-state; return the composed payload
