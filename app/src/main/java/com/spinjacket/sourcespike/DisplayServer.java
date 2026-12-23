@@ -71,6 +71,10 @@ public class DisplayServer {
     private volatile String composedPosMs = "0";
     private volatile String composedPosWall = "0";
     private volatile String composedDurMs = "0";
+    // EQ bars (decorative, play-state driven): whether eq_visualizer is on, and the bar colour
+    // (the title colour, so it follows album theming). Read from the broker-composed payload.
+    private volatile boolean composedEq = false;
+    private volatile String composedEqColor = "#048a9b";
 
     // Sonos-style zone prompt (set by MainActivity.autoTick): the discovered zones that are
     // playing, whether to ASK which to follow, and the one currently followed. Injected into
@@ -111,6 +115,9 @@ public class DisplayServer {
         this.composedPosMs      = npNum(payloadJson, "position_ms", "0");
         this.composedPosWall    = npNum(payloadJson, "pos_wall_ms", "0");
         this.composedDurMs      = npNum(payloadJson, "duration_ms", "0");
+        this.composedEq         = payloadJson != null && payloadJson.contains("\"equalizer\":true");
+        String _tc = jsonStr(payloadJson, "title_color");
+        this.composedEqColor    = (_tc == null || _tc.isEmpty()) ? "#048a9b" : _tc;
         this.rev++;
     }
 
@@ -250,11 +257,16 @@ public class DisplayServer {
 
     private String stateJson(String since) {
         long r = rev;
+        boolean fallback = title.isEmpty() && artist.isEmpty();
+        // EQ bars (decorative): the #sjeq layer polls /localtv/state for on/busy/color. The stick has
+        // no audio analyzer, so drive it by play-state - animate (busy) whenever the EQ is enabled and
+        // music is playing. Emitted in EVERY branch so it doesn't flicker between revision bumps.
+        boolean eqOn = composedEq && !fallback;
+        String eqFields = "\"on\":" + eqOn + ",\"busy\":" + eqOn + ",\"color\":\"" + esc(composedEqColor) + "\",";
         boolean changed = !String.valueOf(r).equals(since);
         if (!changed) {
-            return "{\"build\":\"local\",\"changed\":false,\"revision\":\"" + r + "\"}";
+            return "{\"build\":\"local\"," + eqFields + "\"changed\":false,\"revision\":\"" + r + "\"}";
         }
-        boolean fallback = title.isEmpty() && artist.isEmpty();
         String look = composed;
         if (look != null) {
             // Splice the LIVE now-playing into the broker's composed look, and override
@@ -270,7 +282,7 @@ public class DisplayServer {
             look = look.replace("\"showing_fallback\":true", "\"showing_fallback\":" + fallback)
                        .replace("\"showing_fallback\":false", "\"showing_fallback\":" + fallback);
             look = injectZones(look);
-            return "{\"build\":\"local\",\"changed\":true,\"revision\":\"" + r + "\",\"payload\":" + look + "}";
+            return "{\"build\":\"local\"," + eqFields + "\"changed\":true,\"revision\":\"" + r + "\",\"payload\":" + look + "}";
         }
         // Fallback minimal payload (pre-binding or broker unreachable): still shows the
         // cover on a blurred background so the stick is never blank.
@@ -281,7 +293,7 @@ public class DisplayServer {
             "\"text\":{\"show_track\":true,\"title_color\":\"#ffffff\",\"artist_color\":\"#cccccc\"}," +
             "\"branding\":{\"show_logo\":true}," +
             "\"mode\":{\"display_mode\":\"standard\",\"showing_fallback\":" + fallback + "}}";
-        return "{\"build\":\"local\",\"changed\":true,\"revision\":\"" + r + "\",\"payload\":" + payload + "}";
+        return "{\"build\":\"local\"," + eqFields + "\"changed\":true,\"revision\":\"" + r + "\",\"payload\":" + payload + "}";
     }
 
     /** Overwrite the composed payload's zone placeholders with the stick's LIVE zone set, so the
