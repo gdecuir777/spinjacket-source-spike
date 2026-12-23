@@ -111,6 +111,10 @@ public class MainActivity extends Activity {
     private volatile String lastTrackKey = "";
     private volatile String lastPushedKey = "";   // last track actually DELIVERED to the display (self-heal)
     private volatile String lastTitle = "", lastArtist = "", lastAlbum = "", lastCover = "";   // for the live look-refresh
+    // 2b/2c: album dominant color (for the broker gradient) + playback position/duration + the
+    // device wall-clock at the position read (so the engine can interpolate synced lyrics).
+    private volatile String lastDominant = "";
+    private volatile long lastPosMs = 0, lastDurMs = 0, lastPosWall = 0;
     private final ExecutorService resolveExec = Executors.newSingleThreadExecutor();
 
     // AUTO source: follow whichever discovered zone is playing (like the PC app's auto_source).
@@ -698,6 +702,68 @@ public class MainActivity extends Activity {
         onTrack(title, artist, album, key);
     }
 
+    /** "H:MM:SS" / "MM:SS" / "SS" -> milliseconds (Sonos RelTime/TrackDuration). 0 on failure. */
+    private static long hmsToMs(String t) {
+        if (t == null) return 0;
+        t = t.trim();
+        if (t.isEmpty()) return 0;
+        try {
+            long s = 0;
+            for (String part : t.split(":")) s = s * 60 + Long.parseLong(part.trim());
+            return s * 1000L;
+        } catch (Exception e) { return 0; }
+    }
+
+    /** Album dominant VIBRANT color for the broker gradient (Bucket 2b). Faithful port of the PC
+     *  _extract_dominant_vibrant + get_gradient_colors fallback: downscale the cover, vote each
+     *  colorful pixel's vibrancy into one of 12 half-rotated hue buckets, take the winning bucket's
+     *  vibrancy-weighted mean, reject dark/monochrome. Returns "#rrggbb", or "" (broker keeps neutral). */
+    private String extractDominantHex(String coverUrl) {
+        try {
+            if (coverUrl == null || !coverUrl.startsWith("http")) return "";
+            byte[] bytes = httpGetBytes(coverUrl, 6000);
+            Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+            if (bmp == null) return "";
+            int W = bmp.getWidth(), H = bmp.getHeight();
+            if (W <= 0 || H <= 0) return "";
+            int S = 100;
+            int sw = (W >= H) ? S : Math.max(1, W * S / H);
+            int sh = (H >= W) ? S : Math.max(1, H * S / W);
+            Bitmap small = Bitmap.createScaledBitmap(bmp, Math.max(1, sw), Math.max(1, sh), true);
+            int w = small.getWidth(), h = small.getHeight(), n = w * h;
+            int[] px = new int[n];
+            small.getPixels(px, 0, w, 0, 0, w, h);
+            int step = Math.max(1, n / 500);
+            final int NB = 12;
+            double[] vib = new double[NB], wr = new double[NB], wg = new double[NB], wb = new double[NB];
+            for (int i = 0; i < n; i += step) {
+                int c = px[i];
+                int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+                int mx = Math.max(r, Math.max(g, b)), mn = Math.min(r, Math.min(g, b));
+                int sat = mx - mn;
+                double bright = (r + g + b) / 3.0;
+                if (sat < 30 || bright < 40) continue;   // grey / near-black pixels don't vote
+                double d = mx - mn, hue;
+                if (mx == r)      hue = (((g - b) / d) % 6.0) / 6.0;
+                else if (mx == g) hue = (((b - r) / d) + 2.0) / 6.0;
+                else              hue = (((r - g) / d) + 4.0) / 6.0;
+                if (hue < 0) hue += 1.0;
+                int idx = (int) (((hue + 1.0 / (2 * NB)) % 1.0) * NB);
+                if (idx < 0) idx = 0; if (idx >= NB) idx = NB - 1;
+                double v = sat * 0.7 + Math.min(bright, 200) * 0.3;
+                vib[idx] += v; wr[idx] += v * r; wg[idx] += v * g; wb[idx] += v * b;
+            }
+            int best = -1; double bestv = 0;
+            for (int i = 0; i < NB; i++) if (vib[i] > bestv) { bestv = vib[i]; best = i; }
+            if (best < 0 || bestv <= 0) return "";
+            int r = (int) (wr[best] / vib[best]), g = (int) (wg[best] / vib[best]), b = (int) (wb[best] / vib[best]);
+            double avgB = (r + g + b) / 3.0;
+            int sat2 = Math.max(r, Math.max(g, b)) - Math.min(r, Math.min(g, b));
+            if (avgB < 60 || sat2 < 30) return "";   // get_gradient_colors fallback: too dark/monochrome
+            return String.format("#%02x%02x%02x", r & 255, g & 255, b & 255);
+        } catch (Throwable e) { return ""; }
+    }
+
     /** Ensure the display has the current track: push title/artist now, resolve the cover
      *  on the broker, then push the cover. SELF-HEALING: keyed by lastPushedKey (what the
      *  display actually received), NOT lastTrackKey (what we've logged). If the server
@@ -718,6 +784,7 @@ public class MainActivity extends Activity {
             if (server != null && key.equals(lastPushedKey)) {   // ignore a stale resolve if the track moved on
                 server.update(title, artist, album, cover == null ? "" : cover);
                 lastTitle = title; lastArtist = artist; lastAlbum = album; lastCover = (cover == null ? "" : cover);
+                lastDominant = extractDominantHex(cover == null ? "" : cover);   // 2b: album dominant for the broker gradient
                 // Pull the owner's composed look from the broker (tier-gated + assets) and
                 // merge it over the live now-playing. Only when bound to an account.
                 if (!token.isEmpty()) refreshLook(title, artist, album, cover == null ? "" : cover);
@@ -830,6 +897,10 @@ public class MainActivity extends Activity {
         title = unescapeXml(title);
         artist = unescapeXml(artist);
         album = unescapeXml(album);
+        // 2c: playback position/duration come from the SAME GetPositionInfo response.
+        lastPosMs = hmsToMs(between(resp, "<RelTime>", "</RelTime>"));
+        lastDurMs = hmsToMs(between(resp, "<TrackDuration>", "</TrackDuration>"));
+        lastPosWall = System.currentTimeMillis();
         return new String[]{title, artist, album, diag};
     }
 
@@ -853,6 +924,11 @@ public class MainActivity extends Activity {
         if (artist.isEmpty()) artist = orEmpty(between(xml, "<title2>", "</title2>"));
         String album = orEmpty(between(xml, "<album>", "</album>"));
         if (album.isEmpty()) album = orEmpty(between(xml, "<title3>", "</title3>"));
+        // 2c: BluOS reports position <secs> and duration <totlen> in seconds.
+        long bp = 0, bd = 0;
+        try { bp = (long) (Double.parseDouble(orEmpty(between(xml, "<secs>", "</secs>")).trim()) * 1000.0); } catch (Exception e) {}
+        try { bd = (long) (Double.parseDouble(orEmpty(between(xml, "<totlen>", "</totlen>")).trim()) * 1000.0); } catch (Exception e) {}
+        lastPosMs = bp; lastDurMs = bd; lastPosWall = System.currentTimeMillis();
         return new String[]{unescapeXml(title).trim(), unescapeXml(artist).trim(), unescapeXml(album).trim()};
     }
 
@@ -877,6 +953,8 @@ public class MainActivity extends Activity {
                 + "\"artist\":\"" + jsonEsc(artist) + "\","
                 + "\"album\":\"" + jsonEsc(album) + "\","
                 + "\"art_url\":\"" + jsonEsc(cover) + "\","
+                + "\"dominant\":\"" + jsonEsc(lastDominant) + "\","
+                + "\"position_ms\":" + lastPosMs + ",\"duration_ms\":" + lastDurMs + ",\"pos_wall_ms\":" + lastPosWall + ","
                 + "\"source\":\"standalone\",\"is_spotify\":false}}";
         String res = httpPostJson(BROKER + "/display/local-state", body, 12000);
         return extractJsonObject(res, "\"payload\":");

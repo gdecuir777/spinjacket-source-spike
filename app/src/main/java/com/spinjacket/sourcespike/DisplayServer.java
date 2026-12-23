@@ -66,6 +66,11 @@ public class DisplayServer {
     private volatile String composedArtMode = "album";
     private volatile String composedArtistUrls = "[]";
     private volatile String composedRotateSecs = "10";
+    // 2c: carry playback position/duration + the device wall-clock at the read, so the engine
+    // interpolates synced lyrics against its own (same-device) clock between polls.
+    private volatile String composedPosMs = "0";
+    private volatile String composedPosWall = "0";
+    private volatile String composedDurMs = "0";
 
     public DisplayServer(String html, Log log) {
         this.html = html != null ? html : "<html><body>no engine</body></html>";
@@ -84,6 +89,9 @@ public class DisplayServer {
         this.composedArtMode    = npStr(payloadJson, "art_mode", "album");
         this.composedArtistUrls = npArr(payloadJson, "artist_image_urls");
         this.composedRotateSecs = npNum(payloadJson, "rotate_secs", "10");
+        this.composedPosMs      = npNum(payloadJson, "position_ms", "0");
+        this.composedPosWall    = npNum(payloadJson, "pos_wall_ms", "0");
+        this.composedDurMs      = npNum(payloadJson, "duration_ms", "0");
         this.rev++;
     }
 
@@ -249,6 +257,7 @@ public class DisplayServer {
                 "\"art_mode\":\"" + esc(composedArtMode) + "\"," +
                 "\"artist_image_urls\":" + composedArtistUrls + "," +
                 "\"rotate_secs\":" + composedRotateSecs + "," +
+                "\"position_ms\":" + composedPosMs + ",\"pos_wall_ms\":" + composedPosWall + ",\"duration_ms\":" + composedDurMs + "," +
                 "\"is_spotify\":false}";
     }
 
