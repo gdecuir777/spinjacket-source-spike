@@ -72,6 +72,25 @@ public class DisplayServer {
     private volatile String composedPosWall = "0";
     private volatile String composedDurMs = "0";
 
+    // Sonos-style zone prompt (set by MainActivity.autoTick): the discovered zones that are
+    // playing, whether to ASK which to follow, and the one currently followed. Injected into
+    // /localtv/state so the TV engine can show the picker; answered via /localtv/zone-select.
+    private volatile String zonesJson = "[]";
+    private volatile boolean zonePromptFlag = false;
+    private volatile String zoneCurrent = "";
+    public interface ZoneAnswerListener { void onZoneAnswer(String target); }
+    private volatile ZoneAnswerListener zoneAnswerListener = null;
+    public void setZoneAnswerListener(ZoneAnswerListener l) { this.zoneAnswerListener = l; }
+
+    /** MainActivity publishes the live zone set here; bumps rev (only on a real change) so the TV re-renders. */
+    public void setZones(String zones, boolean prompt, String current) {
+        String z = (zones == null || zones.isEmpty()) ? "[]" : zones;
+        String cur = (current == null) ? "" : current;
+        if (z.equals(this.zonesJson) && prompt == this.zonePromptFlag && cur.equals(this.zoneCurrent)) return;
+        this.zonesJson = z; this.zonePromptFlag = prompt; this.zoneCurrent = cur;
+        this.rev++;
+    }
+
     public DisplayServer(String html, Log log) {
         this.html = html != null ? html : "<html><body>no engine</body></html>";
         this.log = log;
@@ -137,9 +156,14 @@ public class DisplayServer {
             c.setSoTimeout(8000);
             BufferedReader in = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8));
             String reqLine = in.readLine();
-            // drain headers
+            // drain headers, capturing Content-Length so we can read a POST body (zone actions)
+            int contentLength = 0;
             String h;
-            while ((h = in.readLine()) != null && !h.isEmpty()) { /* ignore */ }
+            while ((h = in.readLine()) != null && !h.isEmpty()) {
+                if (h.regionMatches(true, 0, "Content-Length:", 0, 15)) {
+                    try { contentLength = Integer.parseInt(h.substring(15).trim()); } catch (Exception ignore) {}
+                }
+            }
             if (reqLine == null) { c.close(); return; }
 
             String path = "/", query = "";
@@ -158,6 +182,18 @@ public class DisplayServer {
                         stateJson(param(query, "since")).getBytes(StandardCharsets.UTF_8));
             } else if (path.equals("/localtv/asset")) {
                 proxyAsset(c, query);
+            } else if (path.equals("/localtv/action")) {
+                // The TV engine's screen menu posts actions here (zone prompt: set_zone / keep_zone,
+                // answered with the Fire TV remote). Read the JSON body and route a zone answer.
+                String bodyStr = "";
+                if (contentLength > 0) {
+                    char[] buf = new char[Math.min(contentLength, 8192)];
+                    int rd = 0, want = Math.min(contentLength, buf.length);
+                    while (rd < want) { int n = in.read(buf, rd, want - rd); if (n < 0) break; rd += n; }
+                    bodyStr = new String(buf, 0, rd);
+                }
+                handleAction(bodyStr);
+                writeResponse(c, 200, "application/json; charset=utf-8", "{\"ok\":true}".getBytes(StandardCharsets.UTF_8));
             } else {
                 writeResponse(c, 404, "text/plain; charset=utf-8", "not found".getBytes(StandardCharsets.UTF_8));
             }
@@ -233,6 +269,7 @@ public class DisplayServer {
             }
             look = look.replace("\"showing_fallback\":true", "\"showing_fallback\":" + fallback)
                        .replace("\"showing_fallback\":false", "\"showing_fallback\":" + fallback);
+            look = injectZones(look);
             return "{\"build\":\"local\",\"changed\":true,\"revision\":\"" + r + "\",\"payload\":" + look + "}";
         }
         // Fallback minimal payload (pre-binding or broker unreachable): still shows the
@@ -245,6 +282,56 @@ public class DisplayServer {
             "\"branding\":{\"show_logo\":true}," +
             "\"mode\":{\"display_mode\":\"standard\",\"showing_fallback\":" + fallback + "}}";
         return "{\"build\":\"local\",\"changed\":true,\"revision\":\"" + r + "\",\"payload\":" + payload + "}";
+    }
+
+    /** Overwrite the composed payload's zone placeholders with the stick's LIVE zone set, so the
+     *  TV picker reflects what's actually playing now (not the broker's 8s-old echo). The broker
+     *  always emits the defaults below, so literal replacement is safe. */
+    private String injectZones(String look) {
+        try {
+            look = look.replace("\"sonos_zones\":[]", "\"sonos_zones\":" + zonesJson);
+            look = look.replace("\"sonos_zone_prompt\":false", "\"sonos_zone_prompt\":" + zonePromptFlag);
+            look = look.replace("\"sonos_current\":\"\"", "\"sonos_current\":\"" + esc(zoneCurrent) + "\"");
+        } catch (Exception e) { /* leave look unchanged */ }
+        return look;
+    }
+
+    /** Route a screen-menu action from the TV engine. Only zone answers are acted on here;
+     *  set_zone{ip} switches, keep_zone keeps. Other actions are no-ops on the stick for now. */
+    private void handleAction(String body) {
+        try {
+            String action = jsonStr(body, "action");
+            ZoneAnswerListener zl = zoneAnswerListener;
+            if (zl == null) return;
+            if ("set_zone".equals(action)) {
+                String ip = jsonStr(body, "ip");
+                if (ip != null && !ip.isEmpty()) zl.onZoneAnswer(ip);
+            } else if ("keep_zone".equals(action)) {
+                zl.onZoneAnswer("__keep__");
+            }
+        } catch (Exception e) { /* ignore a malformed action */ }
+    }
+
+    /** Minimal JSON string-value extractor for a flat object: "key":"value". Null if absent. */
+    private static String jsonStr(String body, String key) {
+        try {
+            if (body == null) return null;
+            String needle = "\"" + key + "\"";
+            int k = body.indexOf(needle); if (k < 0) return null;
+            int colon = body.indexOf(':', k + needle.length()); if (colon < 0) return null;
+            int i = colon + 1;
+            while (i < body.length() && (body.charAt(i) == ' ' || body.charAt(i) == '\t')) i++;
+            if (i >= body.length() || body.charAt(i) != '"') return null;
+            StringBuilder sb = new StringBuilder(); boolean esc = false;
+            for (int j = i + 1; j < body.length(); j++) {
+                char ch = body.charAt(j);
+                if (esc) { sb.append(ch); esc = false; }
+                else if (ch == '\\') esc = true;
+                else if (ch == '"') break;
+                else sb.append(ch);
+            }
+            return sb.toString();
+        } catch (Exception e) { return null; }
     }
 
     /** The live now-playing object (album-art mode). Spliced into the composed look. */

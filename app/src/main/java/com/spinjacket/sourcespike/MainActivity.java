@@ -121,6 +121,17 @@ public class MainActivity extends Activity {
     private volatile boolean autoMode = false;
     private volatile String autoActiveIp = null;                 // zone auto currently follows
     private final Map<String, String> protoByIp = new java.util.concurrent.ConcurrentHashMap<>(); // ip -> "sonos"/"bluos"
+    // Auto source priority (from the broker-composed payload) + sticky-selection state (GDe 2026-12-23).
+    // Mirrors the PC app's auto_source_order + sticky priority: keep the source we follow while it
+    // plays, let only a HIGHER-priority source type preempt, and ride out a gap with a grace window.
+    private volatile String[] autoSourceOrder = {"soundtrack", "sonos", "bluos", "roon", "spotify"};
+    private volatile long autoIdleSince = 0L;          // when the followed zone went quiet (grace timer)
+    private static final long AUTO_GRACE_MS = 13000L;  // ride out a song gap before dropping (PC: 13s)
+    // Sonos-style zone prompt: follow ONE zone; ASK (never auto-switch) when another room also plays.
+    private volatile boolean zonePrompt = false;
+    private volatile String zonePromptSig = "";        // sorted playing IPs when last raised/dismissed
+    private volatile String lastZonesJson = "[]";      // zones snapshot (for the broker + local surfaces)
+    private volatile String pendingZoneTarget = null;  // a surface's answer: an ip to follow, or "__keep__"
     private int consecFail = 0;
     private final Map<String, String> roomNames = new LinkedHashMap<>();
     private final SimpleDateFormat clock = new SimpleDateFormat("HH:mm:ss", Locale.US);
@@ -180,6 +191,7 @@ public class MainActivity extends Activity {
                     html = new String(readAll(is), "UTF-8");
                 }
                 server = new DisplayServer(html, this::log);
+                server.setZoneAnswerListener(t -> pendingZoneTarget = t);
                 server.start();
                 server.setBrokerAuth(BROKER, token);   // may be "" until pairing completes
             } catch (Exception e) {
@@ -552,31 +564,133 @@ public class MainActivity extends Activity {
     /** AUTO: keep following the committed zone while it plays; when it idles, re-scan all
      *  discovered zones and follow the first one that's playing (like the PC app's auto_source). */
     private void autoTick() {
-        // 1. committed zone still playing? keep showing it (1 probe, cheap)
-        if (autoActiveIp != null) {
-            String[] p = probe(autoActiveIp);
-            if (p != null && isPlaying(p[0], p[1]) && !(p[2].isEmpty() && p[3].isEmpty())) {
-                feed(autoActiveIp, p);
-                return;
+        // 0. Honor a pending answer from a control surface (phone remote / portal / TV).
+        String ans = pendingZoneTarget;
+        if (ans != null) {
+            pendingZoneTarget = null;
+            if (!"__keep__".equals(ans) && roomNames.containsKey(ans)) {
+                autoActiveIp = ans; lastTrackKey = ""; lastPushedKey = ""; autoIdleSince = 0;
+                log("Zone: switched to " + roomFor(ans) + " by request");
+            } else {
+                log("Zone: keeping " + (autoActiveIp == null ? "current" : roomFor(autoActiveIp)));
             }
+            zonePrompt = false;   // answered; don't re-raise until the playing set changes
         }
-        // 2. re-scan every discovered zone for the first that is playing
+
+        // 1. Probe every discovered zone; collect the ones actually playing. Entry = {ip,title,artist,album,proto}.
         java.util.List<String> ips;
         synchronized (roomNames) { ips = new java.util.ArrayList<>(roomNames.keySet()); }
+        java.util.List<String[]> playing = new java.util.ArrayList<>();
+        String[] curP = null;
         for (String ip : ips) {
             String[] p = probe(ip);
             if (p != null && isPlaying(p[0], p[1]) && !(p[2].isEmpty() && p[3].isEmpty())) {
-                if (!ip.equals(autoActiveIp)) {
-                    autoActiveIp = ip; lastTrackKey = ""; lastPushedKey = "";
-                    log("Auto: now following " + roomFor(ip) + " (" + p[0] + ")");
-                }
-                feed(ip, p);
-                return;
+                playing.add(new String[]{ip, p[2], p[3], p[4], p[0]});
+                if (ip.equals(autoActiveIp)) curP = p;
             }
         }
-        // 3. nothing playing anywhere -> idle logo
-        if (autoActiveIp != null) { autoActiveIp = null; log("Auto: nothing playing; waiting..."); }
-        if (server != null) server.update("", "", "", "");
+
+        // 2. Nothing playing anywhere -> idle.
+        if (playing.isEmpty()) {
+            if (autoActiveIp != null) { autoActiveIp = null; autoIdleSince = 0; log("Auto: nothing playing; waiting..."); }
+            zonePrompt = false; zonePromptSig = "";
+            publishZones(playing);
+            if (server != null) server.update("", "", "", "");
+            return;
+        }
+
+        // 3. Highest-priority playing zone (lowest source-type rank; ties keep discovery order).
+        String bestIp = playing.get(0)[0]; int bestRank = zoneRank(bestIp);
+        for (String[] e : playing) { int r = zoneRank(e[0]); if (r < bestRank) { bestRank = r; bestIp = e[0]; } }
+        int curRank = (autoActiveIp != null) ? zoneRank(autoActiveIp) : Integer.MAX_VALUE;
+
+        // 4. No current source, or a strictly HIGHER-priority source type is live -> take it (PC preempts
+        //    higher priority immediately). Following the highest-priority zone; the prompt still lets the
+        //    owner pick a different room.
+        if (autoActiveIp == null || bestRank < curRank) {
+            commitZone(bestIp, playing);
+            maybePrompt(playing);
+            return;
+        }
+
+        // 5. Current source is the highest-or-tied priority and still playing -> keep it (sticky). Only
+        //    ASK (never auto-switch) when another room is also playing. THIS is the anti-steal fix.
+        if (curP != null) {
+            autoIdleSince = 0;
+            maybePrompt(playing);
+            feed(autoActiveIp, curP);
+            return;
+        }
+
+        // 6. Current zone went quiet. Ride out a grace window (a song gap) before dropping to another zone.
+        long now = System.currentTimeMillis();
+        if (autoIdleSince == 0) autoIdleSince = now;
+        if ((now - autoIdleSince) < AUTO_GRACE_MS) { maybePrompt(playing); return; }
+
+        // 7. Grace expired: the current source is really gone -> drop to the best playing zone.
+        commitZone(bestIp, playing);
+        maybePrompt(playing);
+    }
+
+    /** Rank a zone by its source TYPE's position in auto_source_order (lower = higher priority). */
+    private int zoneRank(String ip) {
+        String type = protoByIp.get(ip);
+        if (type == null) return Integer.MAX_VALUE;
+        String[] ord = autoSourceOrder;
+        for (int i = 0; i < ord.length; i++) if (ord[i].equals(type)) return i;
+        return Integer.MAX_VALUE;
+    }
+
+    /** Commit to a zone (log + reset dedup on a real change) and feed its current track. */
+    private void commitZone(String ip, java.util.List<String[]> playing) {
+        if (!ip.equals(autoActiveIp)) {
+            autoActiveIp = ip; lastTrackKey = ""; lastPushedKey = "";
+            log("Auto: now following " + roomFor(ip));
+        }
+        autoIdleSince = 0;
+        for (String[] e : playing) {
+            if (e[0].equals(ip)) { feed(ip, new String[]{e[4], "PLAYING", e[1], e[2], e[3]}); break; }
+        }
+    }
+
+    /** Raise/clear the "another room is playing - switch?" prompt and publish the zone list. */
+    private void maybePrompt(java.util.List<String[]> playing) {
+        String sig = sigOf(playing);
+        if (playing.size() >= 2 && autoActiveIp != null) {
+            if (!zonePrompt && !sig.equals(zonePromptSig)) {
+                zonePrompt = true; zonePromptSig = sig;
+                log("Zone: 2+ rooms playing -> asking which to follow");
+            }
+        } else if (zonePrompt) {
+            zonePrompt = false;
+        }
+        publishZones(playing);
+    }
+
+    private static String sigOf(java.util.List<String[]> playing) {
+        java.util.List<String> ips = new java.util.ArrayList<>();
+        for (String[] e : playing) ips.add(e[0]);
+        java.util.Collections.sort(ips);
+        StringBuilder sb = new StringBuilder();
+        for (String s : ips) sb.append(s).append(',');
+        return sb.toString();
+    }
+
+    /** Build the zones snapshot and hand it to the local display server (TV prompt) + stash for the broker. */
+    private void publishZones(java.util.List<String[]> playing) {
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < playing.size(); i++) {
+            String[] e = playing.get(i);
+            if (i > 0) sb.append(',');
+            sb.append("{\"ip\":\"").append(jsonEsc(e[0])).append("\",")
+              .append("\"name\":\"").append(jsonEsc(roomFor(e[0]))).append("\",")
+              .append("\"playing\":true,")
+              .append("\"title\":\"").append(jsonEsc(e[1])).append("\",")
+              .append("\"artist\":\"").append(jsonEsc(e[2])).append("\"}");
+        }
+        sb.append(']');
+        lastZonesJson = sb.toString();
+        if (server != null) server.setZones(lastZonesJson, zonePrompt, autoActiveIp == null ? "" : autoActiveIp);
     }
 
     /** Probe a zone for play-state + track. Returns {proto, state, title, artist, album} or null. */
@@ -939,10 +1053,32 @@ public class MainActivity extends Activity {
     private void refreshLook(String title, String artist, String album, String cover) {
         try {
             String payload = postLocalState(title, artist, album, cover);
-            if (payload != null && server != null) server.setComposed(payload);
+            if (payload != null) {
+                if (server != null) server.setComposed(payload);
+                updateAutoOrder(payload);
+            }
         } catch (Exception e) {
             log("  look compose error: " + e);
         }
+    }
+
+    /** Update the auto source-priority order from the broker-composed payload's top-level
+     *  "auto_source_order":["soundtrack","sonos",...] array. Leaves the current order on any parse miss. */
+    private void updateAutoOrder(String payload) {
+        try {
+            int k = payload.indexOf("\"auto_source_order\"");
+            if (k < 0) return;
+            int a = payload.indexOf('[', k); int b = (a < 0) ? -1 : payload.indexOf(']', a);
+            if (a < 0 || b < 0) return;
+            java.util.List<String> out = new java.util.ArrayList<>();
+            for (String tok : payload.substring(a + 1, b).split(",")) {
+                String s = tok.trim();
+                if (s.length() >= 2 && s.charAt(0) == '"' && s.charAt(s.length() - 1) == '"') s = s.substring(1, s.length() - 1);
+                s = s.trim();
+                if (!s.isEmpty()) out.add(s);
+            }
+            if (!out.isEmpty()) autoSourceOrder = out.toArray(new String[0]);
+        } catch (Exception e) { /* keep current order */ }
     }
 
     /** POST now-playing to the broker /display/local-state; return the composed payload
@@ -955,8 +1091,15 @@ public class MainActivity extends Activity {
                 + "\"art_url\":\"" + jsonEsc(cover) + "\","
                 + "\"dominant\":\"" + jsonEsc(lastDominant) + "\","
                 + "\"position_ms\":" + lastPosMs + ",\"duration_ms\":" + lastDurMs + ",\"pos_wall_ms\":" + lastPosWall + ","
-                + "\"source\":\"standalone\",\"is_spotify\":false}}";
+                + "\"source\":\"standalone\",\"is_spotify\":false}"
+                + ",\"sonos_zones\":" + lastZonesJson
+                + ",\"sonos_zone_prompt\":" + zonePrompt
+                + ",\"sonos_current\":\"" + jsonEsc(autoActiveIp == null ? "" : autoActiveIp) + "\"}";
         String res = httpPostJson(BROKER + "/display/local-state", body, 12000);
+        // A control surface (phone remote / portal) may have answered the zone prompt; the broker
+        // returns the choice here. autoTick applies it on its next pass.
+        String cmd = between(res, "\"zone_cmd\":\"", "\"");
+        if (cmd != null && !cmd.isEmpty()) pendingZoneTarget = cmd;
         return extractJsonObject(res, "\"payload\":");
     }
 
