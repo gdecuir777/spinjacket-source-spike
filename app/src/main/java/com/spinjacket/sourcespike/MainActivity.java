@@ -586,7 +586,10 @@ public class MainActivity extends Activity {
         java.util.List<String[]> playing = new java.util.ArrayList<>();
         String[] curP = null;
         String nps = nowPlayingSource;
-        boolean locked = (nps != null && !nps.isEmpty() && !"auto".equals(nps));
+        // Only lock to sources the stick can actually read over the LAN. "auto" and any
+        // not-yet-built source (mic/roon/soundtrack/spotify) fall through to full auto-detect,
+        // so a stray selection can never blank the screen.
+        boolean locked = "sonos".equals(nps) || "bluos".equals(nps);
         for (String ip : ips) {
             String[] p = probe(ip);
             if (p == null) continue;
