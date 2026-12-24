@@ -117,6 +117,11 @@ public class MainActivity extends Activity {
     // device wall-clock at the position read (so the engine can interpolate synced lyrics).
     private volatile String lastDominant = "";
     private volatile long lastPosMs = 0, lastDurMs = 0, lastPosWall = 0;
+    // Playback position captured PER zone during the probe loop (ip -> {posMs,durMs,posWall}). probe()
+    // sets the shared lastPos* as a side effect for whichever zone it just read, so with several zones
+    // the last one probed (often idle, RelTime 0) would win and freeze synced lyrics at line 1. feed()
+    // applies the ACTIVE zone's captured position so the stick always reports the followed zone's.
+    private final Map<String, long[]> zonePos = new java.util.concurrent.ConcurrentHashMap<>();
     private final ExecutorService resolveExec = Executors.newSingleThreadExecutor();
 
     // AUTO source: follow whichever discovered zone is playing (like the PC app's auto_source).
@@ -665,6 +670,7 @@ public class MainActivity extends Activity {
         for (String ip : ips) {
             String[] p = probe(ip);
             if (p == null) { String pr0 = protoByIp.get(ip); allZones.add(new String[]{ip, "0", "", "", pr0 == null ? "" : pr0}); continue; }
+            zonePos.put(ip, new long[]{lastPosMs, lastDurMs, lastPosWall});   // probe() just set these for THIS ip
             boolean isPl = isPlaying(p[0], p[1]) && !(p[2].isEmpty() && p[3].isEmpty());
             allZones.add(new String[]{ip, isPl ? "1" : "0", p[2], p[3], p[0]});   // p[0] = proto ("sonos"/"bluos")
             if (locked && !nps.equals(p[0])) continue;   // source locked to a specific type (PC parity)
@@ -835,6 +841,10 @@ public class MainActivity extends Activity {
 
     /** Push a probed zone's track to the display (dedup + resolve via onTrack). p = {proto,state,title,artist,album}. */
     private void feed(String ip, String[] p) {
+        // Report the FOLLOWED zone's playback position (for synced lyrics), not whatever zone probe()
+        // happened to read last this tick.
+        long[] pz = zonePos.get(ip);
+        if (pz != null) { lastPosMs = pz[0]; lastDurMs = pz[1]; lastPosWall = pz[2]; }
         String title = p[2], artist = p[3], album = p[4];
         if (title.isEmpty() && artist.isEmpty()) return;
         String key = title + "\u0001" + artist;
