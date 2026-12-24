@@ -189,6 +189,11 @@ public class DisplayServer {
             } else if (path.equals("/localtv/state")) {
                 writeResponse(c, 200, "application/json; charset=utf-8",
                         stateJson(param(query, "since")).getBytes(StandardCharsets.UTF_8));
+            } else if (path.equals("/localtv/eq")) {
+                // The #sjeq layer polls this for on/busy/color/bpm (it was never served before, so the
+                // EQ bars never turned on). Same fields the state branch splices in.
+                writeResponse(c, 200, "application/json; charset=utf-8",
+                        eqJson().getBytes(StandardCharsets.UTF_8));
             } else if (path.equals("/localtv/asset")) {
                 proxyAsset(c, query);
             } else if (path.equals("/localtv/action")) {
@@ -255,6 +260,15 @@ public class DisplayServer {
         } finally {
             if (conn != null) conn.disconnect();
         }
+    }
+
+    /** Standalone EQ feed for the #sjeq layer (/localtv/eq). No audio analyzer on the stick, so the
+     *  bars animate (busy) whenever the EQ is enabled and music is playing, pulsing to the track BPM. */
+    private String eqJson() {
+        boolean fallback = title.isEmpty() && artist.isEmpty();
+        boolean eqOn = composedEq && !fallback;
+        return "{\"on\":" + eqOn + ",\"busy\":" + eqOn + ",\"color\":\"" + esc(composedEqColor)
+                + "\",\"bpm\":" + composedBpm + ",\"levels\":[]}";
     }
 
     private String stateJson(String since) {
