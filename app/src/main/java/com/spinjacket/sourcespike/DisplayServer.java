@@ -76,6 +76,8 @@ public class DisplayServer {
     private volatile boolean composedEq = false;
     private volatile String composedEqColor = "#048a9b";
     private volatile String composedBpm = "110";   // track tempo (from the broker/Deezer) so the EQ pulses to the beat
+    // Per-screen settings QR (stick builds these from the broker settings_code; empty for non-Pro).
+    private volatile String settingsQr = "", settingsUrl = "";
 
     // Sonos-style zone prompt (set by MainActivity.autoTick): the discovered zones that are
     // playing, whether to ASK which to follow, and the one currently followed. Injected into
@@ -147,6 +149,14 @@ public class DisplayServer {
         this.album = nz(album);
         this.artUrl = nz(artUrl);
         this.rev++;
+    }
+
+    /** Per-screen settings QR image URL + settings page URL, supplied by the stick (empty for non-Pro). */
+    public void setSettingsQr(String qr, String url) {
+        qr = nz(qr); url = nz(url);
+        if (!qr.equals(this.settingsQr) || !url.equals(this.settingsUrl)) {
+            this.settingsQr = qr; this.settingsUrl = url; this.rev++;
+        }
     }
 
     private void acceptLoop() {
@@ -279,9 +289,10 @@ public class DisplayServer {
         // music is playing. Emitted in EVERY branch so it doesn't flicker between revision bumps.
         boolean eqOn = composedEq && !fallback;
         String eqFields = "\"on\":" + eqOn + ",\"busy\":" + eqOn + ",\"color\":\"" + esc(composedEqColor) + "\",\"bpm\":" + composedBpm + ",";
+        String sqFields = "\"settings_qr\":\"" + esc(settingsQr) + "\",\"settings_url\":\"" + esc(settingsUrl) + "\",";
         boolean changed = !String.valueOf(r).equals(since);
         if (!changed) {
-            return "{\"build\":\"local\"," + eqFields + "\"changed\":false,\"revision\":\"" + r + "\"}";
+            return "{\"build\":\"local\"," + eqFields + sqFields + "\"changed\":false,\"revision\":\"" + r + "\"}";
         }
         String look = composed;
         if (look != null) {
@@ -298,7 +309,7 @@ public class DisplayServer {
             look = look.replace("\"showing_fallback\":true", "\"showing_fallback\":" + fallback)
                        .replace("\"showing_fallback\":false", "\"showing_fallback\":" + fallback);
             look = injectZones(look);
-            return "{\"build\":\"local\"," + eqFields + "\"changed\":true,\"revision\":\"" + r + "\",\"payload\":" + look + "}";
+            return "{\"build\":\"local\"," + eqFields + sqFields + "\"changed\":true,\"revision\":\"" + r + "\",\"payload\":" + look + "}";
         }
         // Fallback minimal payload (pre-binding or broker unreachable): still shows the
         // cover on a blurred background so the stick is never blank.
@@ -309,7 +320,7 @@ public class DisplayServer {
             "\"text\":{\"show_track\":true,\"title_color\":\"#ffffff\",\"artist_color\":\"#cccccc\"}," +
             "\"branding\":{\"show_logo\":true}," +
             "\"mode\":{\"display_mode\":\"standard\",\"showing_fallback\":" + fallback + "}}";
-        return "{\"build\":\"local\"," + eqFields + "\"changed\":true,\"revision\":\"" + r + "\",\"payload\":" + payload + "}";
+        return "{\"build\":\"local\"," + eqFields + sqFields + "\"changed\":true,\"revision\":\"" + r + "\",\"payload\":" + payload + "}";
     }
 
     /** Overwrite the composed payload's zone placeholders with the stick's LIVE zone set, so the

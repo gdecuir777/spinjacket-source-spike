@@ -116,6 +116,7 @@ public class MainActivity extends Activity {
     // 2b/2c: album dominant color (for the broker gradient) + playback position/duration + the
     // device wall-clock at the position read (so the engine can interpolate synced lyrics).
     private volatile String lastDominant = "";
+    private volatile String lastSettingsCode = "";   // per-screen settings code from the broker (QR control; Pro only)
     private volatile long lastPosMs = 0, lastDurMs = 0, lastPosWall = 0;
     // Playback position captured PER zone during the probe loop (ip -> {posMs,durMs,posWall}). probe()
     // sets the shared lastPos* as a side effect for whichever zone it just read, so with several zones
@@ -1177,6 +1178,7 @@ public class MainActivity extends Activity {
             String payload = postLocalState(title, artist, album, cover);
             if (payload != null) {
                 if (server != null) server.setComposed(payload);
+                if (server != null) { String c = lastSettingsCode; server.setSettingsQr(c.isEmpty() ? "" : (BROKER + "/qr?s=" + c), c.isEmpty() ? "" : (BROKER + "/standalone/settings?s=" + c)); }
                 updateAutoOrder(payload);
             }
         } catch (Exception e) {
@@ -1232,6 +1234,8 @@ public class MainActivity extends Activity {
         // returns the choice here. autoTick applies it on its next pass.
         String cmd = between(res, "\"zone_cmd\":\"", "\"");
         if (cmd != null && !cmd.isEmpty()) pendingZoneTarget = cmd;
+        String scode = between(res, "\"settings_code\":\"", "\"");
+        lastSettingsCode = (scode == null ? "" : scode);   // empty for non-Pro -> no QR shown
         return extractJsonObject(res, "\"payload\":");
     }
 
