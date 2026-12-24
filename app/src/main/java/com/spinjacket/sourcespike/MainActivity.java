@@ -850,7 +850,10 @@ public class MainActivity extends Activity {
         stopPolling();
         poller = Executors.newSingleThreadScheduledExecutor();
         pollTask = poller.scheduleWithFixedDelay(this::tick, 0, 4, TimeUnit.SECONDS);
-        poller.scheduleWithFixedDelay(this::lookTick, 8, 8, TimeUnit.SECONDS);
+        // Settings/zone-cmd sync with the broker. Was 8s, which made owner changes on the phone take
+        // 8s+ (the delay runs AFTER each round-trip completes); 3s makes them apply in a few seconds.
+        // The POST itself is dispatched off-thread (resolveExec) so this stays cheap. (GDe 2026-12-23)
+        poller.scheduleWithFixedDelay(this::lookTick, 3, 3, TimeUnit.SECONDS);
     }
 
     /** Re-pull the broker-composed look so settings changes apply live (no song change
