@@ -243,6 +243,7 @@ public class DisplayServer {
             if (name.equals("logo")) kind = "logo";
             else if (name.equals("cover")) kind = "cover";
             else if (name.equals("scene")) kind = "scene:" + udec(param(query, "s"));
+            else if (name.startsWith("slide:") || name.startsWith("pslide:") || name.startsWith("set:")) kind = name;   // idle/slideshow + content-set images (same R2 keys as the PC)
             if (kind != null) url = brokerBase + "/display/asset?token=" + URLEncoder.encode(token, "UTF-8") + "&kind=" + URLEncoder.encode(kind, "UTF-8");
         }
         if (url == null) {
