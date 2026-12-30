@@ -210,6 +210,7 @@ public class MainActivity extends Activity {
                 server.setZoneAnswerListener(t -> pendingZoneTarget = t);
                 server.start();
                 server.setBrokerAuth(BROKER, token);   // may be "" until pairing completes
+                primeLook();   // PC parity: fetch the composed look now so the idle fallback slideshow shows before the first song
             } catch (Exception e) {
                 log("Display server failed to start: " + e);
             }
@@ -244,6 +245,7 @@ public class MainActivity extends Activity {
                             token = tok;
                             prefs.edit().putString("sj_token", token).apply();
                             if (server != null) server.setBrokerAuth(BROKER, token);
+                            primeLook();   // PC parity: prime the composed look so idle fallback shows before the first song
                             log("Account linked. This display is now claimed.");
                             ui.post(this::hidePairView);
                             break;
@@ -1170,6 +1172,15 @@ public class MainActivity extends Activity {
     }
 
     // ------------------------------------------------------------- HTTP util
+    /** Prime the composed look once we're bound, so the idle fallback slideshow is available
+     *  BEFORE the first song plays (PC parity: the PC always has a composed payload). Runs on
+     *  resolveExec after the display server + token exist; refreshLook("" ,...) carries empty
+     *  now-playing, and the broker fills slideshow/branding from the owner's tier + defaults. */
+    private void primeLook() {
+        if (token.isEmpty() || server == null) return;
+        resolveExec.execute(() -> refreshLook("", "", "", ""));
+    }
+
     /** Ask the broker to COMPOSE the full render look for this now-playing (tier-gated,
      *  owner assets), then hand it to the display server. Per-song, but cheap (the broker
      *  composer makes no external calls). Failure leaves the last look (or minimal) in place. */
