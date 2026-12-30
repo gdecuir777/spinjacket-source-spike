@@ -337,9 +337,7 @@
     if(t==='random'){ t=TR_POOL[Math.floor(Math.random()*TR_POOL.length)]; }
     if(!TR_SUPP[t]){ t='crossfade'; }         // unknown id -> crossfade
     var apply=function(){
-      var _old=a.getAttribute('src');
       for(var i=0;i<TR_POOL.length;i++){ a.classList.remove('anim-'+TR_POOL[i]); }
-      if(t!=='none' && a.id==='fallback-slide' && _old && _old!==u){ var _fbc=document.getElementById('fallback'); if(_fbc){ _fbc.style.backgroundImage='url("'+_old+'")'; _fbc.style.backgroundSize='cover'; _fbc.style.backgroundPosition='center'; clearTimeout(_fbc._sjBgClr); _fbc._sjBgClr=setTimeout(function(){ _fbc.style.backgroundImage='none'; }, 700); } }
       a.src=u; a.style.opacity=1;
       if(t==='none'){ return; }
       void a.offsetWidth;                      // restart the animation on repeat swaps

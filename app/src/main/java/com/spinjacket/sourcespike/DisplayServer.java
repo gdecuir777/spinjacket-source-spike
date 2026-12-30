@@ -263,9 +263,11 @@ public class DisplayServer {
             }
             String ct = conn.getContentType();
             if (ct == null || ct.isEmpty()) ct = "image/png";
+            String cc = conn.getHeaderField("Cache-Control");
+            if (cc == null || cc.isEmpty()) cc = "public, max-age=86400";
             byte[] body;
             try (InputStream in = conn.getInputStream()) { body = readAll(in); }
-            writeResponse(c, 200, ct, body);
+            writeResponse(c, 200, ct, body, cc);
         } catch (Exception e) {
             writeResponse(c, 404, "text/plain; charset=utf-8", "not found".getBytes(StandardCharsets.UTF_8));
         } finally {
@@ -428,6 +430,9 @@ public class DisplayServer {
     }
 
     private void writeResponse(Socket c, int code, String contentType, byte[] body) throws Exception {
+        writeResponse(c, code, contentType, body, "no-store");
+    }
+    private void writeResponse(Socket c, int code, String contentType, byte[] body, String cacheControl) throws Exception {
         OutputStream os = c.getOutputStream();
         String status = (code == 200) ? "200 OK" : (code == 404 ? "404 Not Found" : (code + " Status"));
         StringBuilder head = new StringBuilder();
@@ -435,7 +440,7 @@ public class DisplayServer {
         head.append("Content-Type: ").append(contentType).append("\r\n");
         head.append("Content-Length: ").append(body.length).append("\r\n");
         head.append("Access-Control-Allow-Origin: *\r\n");
-        head.append("Cache-Control: no-store\r\n");
+        head.append("Cache-Control: ").append(cacheControl == null || cacheControl.isEmpty() ? "no-store" : cacheControl).append("\r\n");
         head.append("Connection: close\r\n\r\n");
         os.write(head.toString().getBytes(StandardCharsets.UTF_8));
         os.write(body);
