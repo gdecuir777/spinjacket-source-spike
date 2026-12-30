@@ -232,7 +232,7 @@
   var SJ_PREVIEW = (location.hash.indexOf('preview')>=0) || /[?&]preview=1/.test(location.search);
   if(SJ_PREVIEW){ try{ var _ptm=/[#&?]pt=([^&]+)/.exec(location.href); if(_ptm){ token=decodeURIComponent(_ptm[1]); } }catch(_e){} }
   var sjZones = [], sjZoneCur = '';   // Sonos zones + current pick, for the 'Change zone' menu
-  var slideTimer=null, slideOrder=[], slideOrderPos=0, slideCount=0, slideInterval=10, slidePrefix='slide:', slideShuffle=false, slideRev=0;
+  var slideTimer=null, slideOrder=[], slideOrderPos=0, slideCount=0, slideInterval=10, slidePrefix='slide:', slideShuffle=false, slideRev=0, _slideHardCut=false;
   function stopSlides(){ if(slideTimer){ clearTimeout(slideTimer); slideTimer=null; } var el=document.getElementById('fallback-slide'); if(el) el.style.display='none'; }
   function buildSlideOrder(){
     slideOrder=[]; for(var i=0;i<slideCount;i++){ slideOrder.push(i); }
@@ -242,6 +242,7 @@
   function showSlide(tok){
     var el=document.getElementById('fallback-slide');
     el.onerror=function(){ el.style.display='none'; };
+    var _tr=_slideHardCut?'none':slideTrans; _slideHardCut=false;
     if(slideCount<=0){ el.style.display='none'; return; }
     if(slideCount===1){
       // SINGLE IMAGE: show it ONCE and stop. Do NOT keep re-running the interval
@@ -250,14 +251,14 @@
       // actually changes (slideRev busts the cache so a newly chosen image loads).
       el.style.display='block';
       var u1='/localtv/asset?name='+slidePrefix+'0&v='+slideRev;
-      if(el.getAttribute('src')!==u1){ applyImgTransition(el, u1, slideTrans); }
+      if(el.getAttribute('src')!==u1){ applyImgTransition(el, u1, _tr); }
       if(slideTimer){ clearTimeout(slideTimer); slideTimer=null; }
       return;
     }
     if(slideOrder.length!==slideCount || slideOrderPos>=slideOrder.length){ buildSlideOrder(); }
     var idx=slideOrder[slideOrderPos]; slideOrderPos++;
     el.style.display='block';
-    applyImgTransition(el, '/localtv/asset?name='+slidePrefix+idx+'&v='+slideRev, slideTrans);
+    applyImgTransition(el, '/localtv/asset?name='+slidePrefix+idx+'&v='+slideRev, _tr);
     // Preload the NEXT slide now so its transition is instant (no visible load wait).
     if(slideOrder.length){ var _nidx=slideOrder[slideOrderPos % slideOrder.length];
       if(typeof _nidx!=='undefined'){ var _pi=new Image(); _pi.src='/localtv/asset?name='+slidePrefix+_nidx+'&v='+slideRev; } }
@@ -920,7 +921,7 @@
         var _vnf=document.getElementById('vinyl'); if(_vnf) _vnf.style.display='none';
         slideCount=_sc; slideInterval=_si;
         if(_sc<=0){ stopSlides(); }
-        else if(_pfx!==slidePrefix){ slidePrefix=_pfx; slideRev=_srev; slideOrder=[]; stopSlides(); showSlide(token); }
+        else if(_pfx!==slidePrefix){ slidePrefix=_pfx; slideRev=_srev; slideOrder=[]; slideOrderPos=0; _slideHardCut=true; stopSlides(); showSlide(token); }
         else { if(_srev!==slideRev){ slideRev=_srev; } if(!slideTimer){ showSlide(token); } }
         flogo.style.display=((M.showing_fallback||_noCover) && _showLogo)?'block':'none';
       } else { fb.style.display='none'; stopSlides(); }
