@@ -296,13 +296,14 @@
     var pc=(p.slideshow&&p.slideshow.portrait_count)||0;
     return ((window.innerHeight>window.innerWidth)&&pc>0)?'pslide:':'slide:';
   }
-  var promoTimer=null, promoPhase=null, promoM={}, promoCount=0, promoPfx='slide:', promoIv=10;
+  var promoTimer=null, promoPhase=null, promoM={}, promoCount=0, promoPfx='slide:', promoIv=10, _promoArtIvMs=0;
   var _logoShow=false;   // set by render(): does branding want the venue/assigned logo shown
   var _sjBoxTitle='';    // last title the text box slid in for (re-trigger slide on song change)
   function _sjRgba(hex,a){ hex=String(hex||'#000000').replace('#',''); if(hex.length===3){hex=hex[0]+hex[0]+hex[1]+hex[1]+hex[2]+hex[2];} var r=parseInt(hex.substr(0,2),16)||0,g=parseInt(hex.substr(2,2),16)||0,b=parseInt(hex.substr(4,2),16)||0; return 'rgba('+r+','+g+','+b+','+a+')'; }
-  function stopPromo(){ if(promoTimer){ clearTimeout(promoTimer); promoTimer=null; } promoPhase=null; }
+  function stopPromo(){ if(promoTimer){ clearTimeout(promoTimer); promoTimer=null; } promoPhase=null; _promoArtIvMs=0; }
   function promoArt(){
     promoPhase='art';
+    _promoArtIvMs=Math.max(3,(promoM.promo_art_interval||15))*1000;
     var f=document.getElementById('fallback'); if(f) f.style.display='none';
     stopSlides();
     if(promoTimer) clearTimeout(promoTimer);
@@ -310,7 +311,7 @@
     updateNowSpin();
   }
   function promoSlides(){
-    promoPhase='slides';
+    promoPhase='slides'; _promoArtIvMs=0;
     var f=document.getElementById('fallback'); if(f) f.style.display='block';
     var fl=document.getElementById('fallback-logo'); if(fl) fl.style.display=_logoShow?'block':'none';
     slideCount=promoCount; slidePrefix=promoPfx; slideInterval=Math.max(3,(promoM.promo_slide_interval||promoIv));
@@ -321,7 +322,7 @@
   }
   function runPromo(M, cnt, pfx, iv){
     promoM=M; promoCount=cnt; promoPfx=pfx; promoIv=iv;
-    if(promoPhase===null){ promoArt(); }
+    if(promoPhase===null){ promoPhase='delay'; if(promoTimer) clearTimeout(promoTimer); promoTimer=setTimeout(promoArt, Math.max(0,(M.promo_initial_delay||0))*1000); }
   }
   var artTimer=null, artIdx=0, artShowingArtist=false, artMode='album', artUrls=[], artAlbum='', artPrevAlbum='', _artModePrev='', _spotBgCur='';
   function stopArtRotate(){ if(artTimer){ clearTimeout(artTimer); artTimer=null; } artShowingArtist=false; }
@@ -552,7 +553,7 @@
     }
     sizeArt();
     updateNowSpin();
-    artTimer=setTimeout(artTick, 15000);
+    artTimer=setTimeout(artTick, _promoArtIvMs||15000);
   }
   function spotTick(){
     if(artMode!=='spotlight'){ artTimer=null; return; }   // mode changed -> stop, do not reschedule
@@ -861,7 +862,7 @@
         stopArtRotate(); artIdx=0;
         if(artMode==='artist'){ artShowingArtist=true; setArt(artUrls[0], true); }
         else { artShowingArtist=false; setArt(url, false); }
-        artTimer=setTimeout(artTick, 15000);
+        artTimer=setTimeout(artTick, _promoArtIvMs||15000);
       }
     } else if(artMode==='artist'){
       stopArtRotate();
