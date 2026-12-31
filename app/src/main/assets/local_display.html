@@ -837,9 +837,27 @@
     var fb=document.getElementById('fallback'); if(fb)fb.style.display='none';
     return true;
   }
+  function _sjParseSiriusXm(raw){
+    // SiriusXM over Sonos/BluOS crams its whole now-playing into ONE field, e.g.
+    // "BR P|TYPE=SNG|TITLE Think I'm In Love|ARTIST Eddie Money|ALBUM No Control"
+    // (sometimes a station-name prefix, empty values on ads/idents). Pull the real
+    // fields back out so the raw blob never shows. Returns [title,artist,album] or null.
+    if(!raw||raw.indexOf('TYPE=')<0||raw.indexOf('|')<0) return null;
+    var t='',a='',al='',found=false,segs=raw.split('|');
+    for(var i=0;i<segs.length;i++){ var s=segs[i].trim();
+      if(s==='TITLE'||s.indexOf('TITLE ')===0){ t=s.slice(5).trim(); found=true; }
+      else if(s==='ARTIST'||s.indexOf('ARTIST ')===0){ a=s.slice(6).trim(); found=true; }
+      else if(s==='ALBUM'||s.indexOf('ALBUM ')===0){ al=s.slice(5).trim(); found=true; }
+    }
+    return found?[t,a,al]:null;
+  }
   function render(p){
     _lastPayload=p; try{ var _sn=p&&p.slide_nav; if(_sn&&typeof _sn.seq!=='undefined'&&_sn.seq!==_lastSlideNav){ _lastSlideNav=_sn.seq; sjSlideNav((_sn.dir<0)?-1:1); } }catch(e){}
     var np=p.now_playing||{}, bg=p.background||{}, L=p.layout||{}, T=p.text||{}, B=p.branding||{};
+    // SiriusXM sends its metadata as one raw blob in the title field; normalize it HERE,
+    // in the one shared engine, so every surface shows clean text (empty TITLE -> blank ->
+    // the normal quiet-source fallback). This is the single place -- not per-platform.
+    try{ var _sx=_sjParseSiriusXm(np.title); if(_sx){ np.title=_sx[0]; if(_sx[1])np.artist=_sx[1]; if(_sx[2])np.album=_sx[2]; } }catch(_sxe){}
     sjZones=(p.sonos_zones||[]); sjZoneCur=(p.sonos_current||'');
     try{ window.__sjzoneprompt={prompt:!!p.sonos_zone_prompt,zones:(p.sonos_zones||[]),current:(p.sonos_current||'')}; }catch(e){}
     // Cast-only decorative EQ reads these each frame (see CASTEQ layer). The EQ
