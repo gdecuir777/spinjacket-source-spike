@@ -819,7 +819,7 @@ public class MainActivity extends Activity {
             try {
                 String state = sonosTransportState(ip);
                 String[] np = sonosNowPlaying(ip);
-                return new String[]{"sonos", state, np[0], np[1], np[2]};
+                return new String[]{"sonos", state, np[0], np[1], np[2], np[4]};
             } catch (Exception se) { if (!tryB) return null; }
         }
         try {
@@ -831,7 +831,7 @@ public class MainActivity extends Activity {
             if (artist.isEmpty()) artist = orEmpty(between(xml, "<title2>", "</title2>"));
             String album = orEmpty(between(xml, "<album>", "</album>"));
             if (album.isEmpty()) album = orEmpty(between(xml, "<title3>", "</title3>"));
-            return new String[]{"bluos", state, unescapeXml(title).trim(), unescapeXml(artist).trim(), unescapeXml(album).trim()};
+            return new String[]{"bluos", state, unescapeXml(title).trim(), unescapeXml(artist).trim(), unescapeXml(album).trim(), ""};
         } catch (Exception be) { return null; }
     }
 
@@ -848,7 +848,7 @@ public class MainActivity extends Activity {
         // happened to read last this tick.
         long[] pz = zonePos.get(ip);
         if (pz != null) { lastPosMs = pz[0]; lastDurMs = pz[1]; lastPosWall = pz[2]; }
-        String title = p[2], artist = p[3], album = p[4];
+        String title = p[2], artist = p[3], album = p[4]; String speakerArt = (p.length > 5) ? p[5] : "";
         if (title.isEmpty() && artist.isEmpty()) return;
         String key = title + "\u0001" + artist;
         if (!key.equals(lastTrackKey)) {
@@ -856,7 +856,7 @@ public class MainActivity extends Activity {
             log("[" + roomFor(ip) + "] NOW PLAYING: " + title + "  -  " + artist
                     + (album.isEmpty() ? "" : "  [" + album + "]"));
         }
-        onTrack(title, artist, album, key);
+        onTrack(title, artist, album, key, speakerArt);
     }
 
     private void startPolling() {
@@ -910,7 +910,7 @@ public class MainActivity extends Activity {
         if (np == null && (proto == null || proto.equals("bluos"))) {
             try {
                 String[] b = bluosNowPlaying(ip);
-                np = new String[]{b[0], b[1], b[2], "(bluos)"};
+                np = new String[]{b[0], b[1], b[2], "(bluos)", ""};
                 state = "(bluos)";
                 proto = "bluos";
             } catch (Exception be) {
@@ -923,7 +923,7 @@ public class MainActivity extends Activity {
         if (np == null) return;
         consecFail = 0;
 
-        String title = np[0], artist = np[1], album = np[2], diag = np[3];
+        String title = np[0], artist = np[1], album = np[2], diag = np[3]; String speakerArt = (np.length > 4) ? np[4] : "";
         if (title.isEmpty() && artist.isEmpty()) {
             log("[" + roomFor(ip) + "] state=" + state + " -> nothing parsed. " + diag);
             return;
@@ -938,7 +938,7 @@ public class MainActivity extends Activity {
         // earlier push was lost (the display server wasn't ready yet), it re-pushes on the
         // next read until it lands, so the screen can't stay stuck on the fallback logo
         // while a song is playing.
-        onTrack(title, artist, album, key);
+        onTrack(title, artist, album, key, speakerArt);
     }
 
     /** "H:MM:SS" / "MM:SS" / "SS" -> milliseconds (Sonos RelTime/TrackDuration). 0 on failure. */
@@ -1008,7 +1008,7 @@ public class MainActivity extends Activity {
      *  display actually received), NOT lastTrackKey (what we've logged). If the server
      *  wasn't ready when the track first appeared, the next read re-pushes it - this is the
      *  fix for "stuck on the logo until I restart the app." */
-    private void onTrack(final String title, final String artist, final String album, final String key) {
+    private void onTrack(final String title, final String artist, final String album, final String key, final String speakerArt) {
         if (server == null) return;               // not ready yet; retried next read (lastPushedKey unchanged)
         if (key.equals(lastPushedKey)) return;    // already delivered to the display
         lastPushedKey = key;
@@ -1020,6 +1020,9 @@ public class MainActivity extends Activity {
                 try { Thread.sleep(2000); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
                 cover = resolveCover(title, artist, album);
             }
+            // PC parity: when the CDN/broker lookup finds nothing (e.g. SiriusXM's blob title),
+            // use the Sonos speaker's own art, like the PC's resolve_source_art fallback.
+            if (cover == null && speakerArt != null && !speakerArt.isEmpty()) cover = speakerArt;
             if (server != null && key.equals(lastPushedKey)) {   // ignore a stale resolve if the track moved on
                 server.update(title, artist, album, cover == null ? "" : cover);
                 lastTitle = title; lastArtist = artist; lastAlbum = album; lastCover = (cover == null ? "" : cover);
@@ -1136,11 +1139,20 @@ public class MainActivity extends Activity {
         title = unescapeXml(title);
         artist = unescapeXml(artist);
         album = unescapeXml(album);
+        // PC parity: the Sonos speaker serves its OWN cover (SiriusXM / radio / line-in
+        // included) via upnp:albumArtURI. Read + absolutize it so onTrack can fall back to
+        // it when the broker title lookup misses -- exactly what the PC's resolve_source_art
+        // does (CDN by title first, the speaker's own art when that finds nothing).
+        String artUri = "";
+        if (!metaU.isEmpty()) {
+            artUri = unescapeXml(orEmpty(between(metaU, "<upnp:albumArtURI>", "</upnp:albumArtURI>")).trim());
+            if (!artUri.isEmpty() && artUri.startsWith("/")) artUri = "http://" + ip + ":1400" + artUri;
+        }
         // 2c: playback position/duration come from the SAME GetPositionInfo response.
         lastPosMs = hmsToMs(between(resp, "<RelTime>", "</RelTime>"));
         lastDurMs = hmsToMs(between(resp, "<TrackDuration>", "</TrackDuration>"));
         lastPosWall = System.currentTimeMillis();
-        return new String[]{title, artist, album, diag};
+        return new String[]{title, artist, album, diag, artUri};
     }
 
     private String soap(String ip, String action, String innerArgs) throws Exception {
