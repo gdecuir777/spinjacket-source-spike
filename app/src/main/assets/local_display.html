@@ -910,9 +910,6 @@
     var flogo=document.getElementById('fallback-logo');
     var _dm=M.display_mode||'standard';
     var _showLogo=(B.show_logo!==false);
-    var _noCover=(!url) && (artMode==='album') && !M.showing_fallback && _dm!=='slideshow_only';
-    try{ document.getElementById('display').classList.toggle('nocover', _noCover); }catch(e){}
-    try{ var _artElNC=document.getElementById('art'); if(_artElNC) _artElNC.style.visibility=_noCover?'hidden':'visible'; }catch(e){}
     _logoShow=_showLogo;
     if(_showLogo){
       var _lsrc = B.logo_id
@@ -930,11 +927,11 @@
     if(_fbSlide) fitFallbackSlide();
     var _sh=!!(p.slideshow&&p.slideshow.shuffle);
     if(_sh!==slideShuffle){ slideShuffle=_sh; slideOrder=[]; }   // reshuffle on toggle
-    if(!M.showing_fallback && _dm==='promotion' && _sc>0 && !_noCover){
+    if(!M.showing_fallback && _dm==='promotion' && _sc>0){
       runPromo(M, _sc, _pfx, _si);   // art <-> slides cycle while music plays
     } else {
       stopPromo();
-      var _slides=(M.showing_fallback)||(_dm==='slideshow_only')||_noCover;
+      var _slides=(M.showing_fallback)||(_dm==='slideshow_only');
       if(_slides){
         fb.style.display='block';
         var _vnf=document.getElementById('vinyl'); if(_vnf) _vnf.style.display='none';
@@ -942,7 +939,7 @@
         if(_sc<=0){ stopSlides(); }
         else if(_pfx!==slidePrefix){ slidePrefix=_pfx; slideRev=_srev; slideOrder=[]; slideOrderPos=0; _slideHardCut=true; stopSlides(); showSlide(token); }
         else { if(_srev!==slideRev){ slideRev=_srev; } if(!slideTimer){ showSlide(token); } }
-        flogo.style.display=((M.showing_fallback||_noCover) && _showLogo)?'block':'none';
+        flogo.style.display=(M.showing_fallback && _showLogo)?'block':'none';
       } else { fb.style.display='none'; stopSlides(); }
     }
     psApply(bg, url, _sc, _srev, _pfx, _si);
