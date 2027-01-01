@@ -833,7 +833,10 @@ public class MainActivity extends Activity {
             if (album.isEmpty()) album = orEmpty(between(xml, "<title3>", "</title3>"));
             String bart = unescapeXml(orEmpty(between(xml, "<image>", "</image>")).trim());
             if (!bart.isEmpty() && bart.startsWith("/")) bart = "http://" + ip + ":11000" + bart + (bart.contains("?") ? "&" : "?") + "followRedirects=1";
-            return new String[]{"bluos", state, unescapeXml(title).trim(), unescapeXml(artist).trim(), unescapeXml(album).trim(), bart};
+            String _pt = unescapeXml(title).trim(), _pa = unescapeXml(artist).trim(), _pal = unescapeXml(album).trim();
+            String[] _sx = parseSiriusXm(_pt);   // SiriusXM blob at the source (GDe 2027-01-01)
+            if (_sx != null) { _pt = _sx[0]; if (!_sx[1].isEmpty()) _pa = _sx[1]; if (!_sx[2].isEmpty()) _pal = _sx[2]; }
+            return new String[]{"bluos", state, _pt, _pa, _pal, bart};
         } catch (Exception be) { return null; }
     }
 
@@ -1142,6 +1145,10 @@ public class MainActivity extends Activity {
         title = unescapeXml(title);
         artist = unescapeXml(artist);
         album = unescapeXml(album);
+        // Normalize SiriusXM's blob AT THE SOURCE so the fast device-iTunes cover lookup and the
+        // broker artist-image lookup both get the real title/artist (not "TYPE=SNG|..."). (GDe 2027-01-01)
+        String[] _sx = parseSiriusXm(title);
+        if (_sx != null) { title = _sx[0]; if (!_sx[1].isEmpty()) artist = _sx[1]; if (!_sx[2].isEmpty()) album = _sx[2]; }
         // PC parity: the Sonos speaker serves its OWN cover (SiriusXM / radio / line-in
         // included) via upnp:albumArtURI. Read + absolutize it so onTrack can fall back to
         // it when the broker title lookup misses -- exactly what the PC's resolve_source_art
@@ -1187,7 +1194,10 @@ public class MainActivity extends Activity {
         // bluos_get_now_playing so onTrack can fall back to it when the broker lookup misses.
         String art = unescapeXml(orEmpty(between(xml, "<image>", "</image>")).trim());
         if (!art.isEmpty() && art.startsWith("/")) art = "http://" + ip + ":11000" + art + (art.contains("?") ? "&" : "?") + "followRedirects=1";
-        return new String[]{unescapeXml(title).trim(), unescapeXml(artist).trim(), unescapeXml(album).trim(), art};
+        String _bt = unescapeXml(title).trim(), _ba = unescapeXml(artist).trim(), _bal = unescapeXml(album).trim();
+        String[] _sx = parseSiriusXm(_bt);   // SiriusXM blob at the source (GDe 2027-01-01)
+        if (_sx != null) { _bt = _sx[0]; if (!_sx[1].isEmpty()) _ba = _sx[1]; if (!_sx[2].isEmpty()) _bal = _sx[2]; }
+        return new String[]{_bt, _ba, _bal, art};
     }
 
     // ------------------------------------------------------------- HTTP util
@@ -1206,6 +1216,12 @@ public class MainActivity extends Activity {
     private int artistRetries = 0;
     private void refreshLook(String title, String artist, String album, String cover) {
         try {
+            // No wrong artist: if the track moved on since this (possibly re-scheduled) call was
+            // queued, drop it so a slow artist-image lookup can't paint the previous song's art. (GDe 2027-01-01)
+            if (!(title.isEmpty() && artist.isEmpty())) {
+                String _k = title + "\u0001" + artist;
+                if (!_k.equals(lastPushedKey)) return;
+            }
             String payload = postLocalState(title, artist, album, cover);
             if (payload != null) {
                 if (server != null) server.setComposed(payload);
@@ -1218,13 +1234,18 @@ public class MainActivity extends Activity {
                 try {
                     boolean artMode = payload.contains("\"art_mode\":\"artist\"") || payload.contains("\"art_mode\":\"rotate\"") || payload.contains("\"art_mode\":\"spotlight\"");
                     boolean hasImgs = payload.contains("\"artist_image_urls\":[\"");
-                    if (artMode && !hasImgs) {
+                    boolean pending = payload.contains("\"artist_images_pending\":true");   // broker still looking up Fanart
+                    if (artMode && !hasImgs && pending) {
+                        // Still in flight: re-check so the image lands ~a second after the cache warms,
+                        // instead of waiting out the cold lookup across look ticks.
                         if (artistRetries < 4 && poller != null && !poller.isShutdown()) {
                             artistRetries++;
                             final String ft=title, fa=artist, fal=album, fcv=cover;
                             poller.schedule(() -> refreshLook(ft, fa, fal, fcv), 1500, TimeUnit.MILLISECONDS);
                         }
-                    } else if (hasImgs) {
+                    } else {
+                        // Have images, or the artist is CONFIRMED to have none -> stop re-checking
+                        // (the engine shows the jacket for a confirmed-none artist).
                         artistRetries = 0;
                     }
                 } catch (Exception _are) {}
@@ -1403,6 +1424,23 @@ public class MainActivity extends Activity {
     }
 
     private static String orEmpty(String s) { return s == null ? "" : s; }
+
+    /** SiriusXM over Sonos/BluOS crams its whole now-playing into ONE field, e.g.
+     *  "BR P|TYPE=SNG|TITLE Think I'm In Love|ARTIST Eddie Money|ALBUM No Control".
+     *  Parse the real fields out AT THE SOURCE so the fast device-iTunes cover lookup AND the
+     *  broker artist-image lookup both get the clean title/artist, not the blob. Mirrors
+     *  _sjParseSiriusXm in the display engine. Returns {title,artist,album} or null. (GDe 2027-01-01) */
+    private static String[] parseSiriusXm(String raw) {
+        if (raw == null || raw.indexOf("TYPE=") < 0 || raw.indexOf('|') < 0) return null;
+        String t = "", a = "", al = ""; boolean found = false;
+        for (String seg : raw.split("\\|")) {
+            String s = seg.trim();
+            if (s.equals("TITLE") || s.startsWith("TITLE ")) { t = s.length() > 5 ? s.substring(5).trim() : ""; found = true; }
+            else if (s.equals("ARTIST") || s.startsWith("ARTIST ")) { a = s.length() > 6 ? s.substring(6).trim() : ""; found = true; }
+            else if (s.equals("ALBUM") || s.startsWith("ALBUM ")) { al = s.length() > 5 ? s.substring(5).trim() : ""; found = true; }
+        }
+        return found ? new String[]{t, a, al} : null;
+    }
 
     private static String clip(String s, int n) {
         if (s == null) return "";

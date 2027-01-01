@@ -324,7 +324,7 @@
     promoM=M; promoCount=cnt; promoPfx=pfx; promoIv=iv;
     if(promoPhase===null){ promoPhase='delay'; if(promoTimer) clearTimeout(promoTimer); promoTimer=setTimeout(promoArt, Math.max(0,(M.promo_initial_delay||0))*1000); }
   }
-  var artTimer=null, artIdx=0, artShowingArtist=false, artMode='album', artUrls=[], artAlbum='', artPrevAlbum='', _artModePrev='', _spotBgCur='';
+  var artTimer=null, artIdx=0, artShowingArtist=false, artMode='album', artUrls=[], artAlbum='', artPrevAlbum='', artPrevArtist='', _artModePrev='', _spotBgCur='';
   function stopArtRotate(){ if(artTimer){ clearTimeout(artTimer); artTimer=null; } artShowingArtist=false; }
   var artTrans='crossfade';
   var slideTrans='crossfade';
@@ -542,6 +542,14 @@
       }
     }
     if(isArtist){ a.classList.add('artistimg'); } else { a.classList.remove('artistimg'); }
+  }
+  function artNeutral(){
+    // Blank the artist-image element (fade out, no jacket) while the broker is still looking up
+    // the artist's Fanart, so a slow change never flashes the old artist or the jacket. The big
+    // jacket shows only once the artist is CONFIRMED to have none. (GDe 2027-01-01)
+    var a=document.getElementById('art'); if(!a) return;
+    a.style.opacity=0; a.removeAttribute('data-url'); a.classList.remove('artistimg');
+    for(var _ti=0;_ti<TR_POOL.length;_ti++){ a.classList.remove('anim-'+TR_POOL[_ti]); }
   }
   function artTick(){
     if(artMode==='artist'){
@@ -872,30 +880,39 @@
       : hiRes(np.art_url||'');
     var art=document.getElementById('art');
     artMode=(np.art_mode||'album'); artUrls=(np.artist_image_urls||[]); artAlbum=url;
+    var _artPending=!!np.artist_images_pending;   // broker still looking up this artist's Fanart
     artTrans=((p.transition||{}).art_transition)||'crossfade';
     slideTrans=((p.transition||{}).slideshow_transition)||'crossfade';
-    if(artMode!==_artModePrev){ stopArtRotate(); } _artModePrev=artMode;   // mode switch -> clear timer so the new mode re-inits (GDe 2026-12-12 regression fix)
-    if((artMode==='artist'||artMode==='rotate') && artUrls.length){
-      if(!artTimer || url!==artPrevAlbum){
-        stopArtRotate(); artIdx=0;
-        if(artMode==='artist'){ artShowingArtist=true; setArt(artUrls[0], true); }
+    // Reset the artist-image rotation index ONLY when the image SET changes (new artist, or images
+    // just arrived) - NOT on every song - so Rotate/Artist continue where they left off. (GDe 2027-01-01)
+    var _artistKey=(np.artist||'')+'\u0001'+artUrls.join('\u0002');
+    var _setChanged=(_artistKey!==artPrevArtist);
+    if(artMode!==_artModePrev){ stopArtRotate(); _setChanged=true; } _artModePrev=artMode;   // mode switch -> clear timer so the new mode re-inits (GDe 2026-12-12 regression fix)
+    var _haveArt=artUrls.length>0;
+    if((artMode==='artist'||artMode==='rotate') && _haveArt){
+      if(!artTimer || _setChanged){
+        stopArtRotate(); if(_setChanged){ artIdx=0; }
+        if(artMode==='artist'){ artShowingArtist=true; setArt(artUrls[artIdx%artUrls.length], true); }
         else { artShowingArtist=false; setArt(url, false); }
         artTimer=setTimeout(artTick, _promoArtIvMs||15000);
-      }
+      } else if(artMode==='rotate' && !artShowingArtist){ setArt(url, false); }   // same artist, new song: refresh jacket, keep rotation index
     } else if(artMode==='artist'){
+      // No artist image: hold NEUTRAL while still looking (never flash the jacket or the previous
+      // artist); show the big jacket ONLY once the artist is CONFIRMED to have none. (GDe 2027-01-01)
       stopArtRotate();
-      if(url && url!==artPrevAlbum){ setArt(url, false); }
+      if(_artPending){ artNeutral(); }
+      else { setArt(url, false); }
     } else if(artMode==='spotlight'){
       setArt(url, false);   // album cover -> bottom-right thumbnail (CSS .spotlight sizes it)
-      if(artUrls.length>1){ if(!artTimer || url!==artPrevAlbum){ stopArtRotate(); artIdx=0; artTimer=setTimeout(spotTick, 15000); } }
+      if(artUrls.length>1){ if(!artTimer || _setChanged){ stopArtRotate(); if(_setChanged){ artIdx=0; } artTimer=setTimeout(spotTick, 15000); } }
       else { stopArtRotate(); }
     } else { stopArtRotate(); setArt(url, false); }
-    artPrevAlbum=url;
+    artPrevAlbum=url; artPrevArtist=_artistKey;
     var _isSpot=(artMode==='spotlight'); if(!_isSpot){ _spotBgCur=''; } try{ document.getElementById('display').classList.toggle('spotlight', _isSpot); }catch(e){}
     var bgEl=document.getElementById('bg'); bgEl.style.filter=''; bgEl.style.transform='';
     var _vn=document.getElementById('vinyl'); var _wantVinyl=(!_isSpot && bg.bg_style==='vinyl'); if(!_wantVinyl){ _vn.style.display='none'; document.getElementById('display').classList.remove('vinyl-mode'); }
     var _scn=document.getElementById('scene'), _scn2=document.getElementById('scene2'); if(bg.bg_style!=='scenes' || _isSpot){ if(_scn) _scn.style.display='none'; if(_scn2) _scn2.style.display='none'; _scnReadySrc=''; _scnFront=''; }
-    if(_isSpot){ var _su=(artUrls&&artUrls.length)?artUrls[artIdx%artUrls.length]:url; _vn.style.display='none'; bgEl.className=''; bgEl.style.backgroundColor='#000'; if(_su){ setSpotBg(_su); } else { bgEl.style.backgroundImage='none'; _spotBgCur=''; } }
+    if(_isSpot){ _vn.style.display='none'; bgEl.className=''; bgEl.style.backgroundColor='#000'; var _su=(artUrls&&artUrls.length)?artUrls[artIdx%artUrls.length]:(_artPending?'':url); if(_su){ setSpotBg(_su); } else { bgEl.style.backgroundImage='none'; _spotBgCur=''; } }
     else if(bg.bg_style==='vinyl'){ if(curBgStyle!=='vinyl'){ bgEl.className='bokeh'; bgEl.style.backgroundColor='#04040a'; bgEl.style.backgroundImage='url("'+location.origin+'/localtv/asset?name=bokeh")'; } var _vurl=location.origin+'/localtv/asset?name=vinyl'; if(_vn.src!==_vurl) _vn.src=_vurl; if(_vn.style.display!=='block') _vn.style.display='block'; var _dE=document.getElementById('display'); if(!_dE.classList.contains('vinyl-mode')) _dE.classList.add('vinyl-mode'); }
     else if(bg.bg_style==='scenes'&&bg.scene_name){ var _sceneSrc='/localtv/asset?name=scene&s='+encodeURIComponent(bg.scene_name||'')+'&v='+encodeURIComponent(String(bg.scenes_rev||bg.scene_rev||'0')); var _front=(_scnFront==='scene2')?_scn2:_scn, _back=(_scnFront==='scene2')?_scn:_scn2; if(_sceneSrc!==_scnReadySrc){ if(_scenePreload!==_sceneSrc && _back){ _scenePreload=_sceneSrc; var _rev=function(){ if(_scenePreload!==_sceneSrc) return; _scenePreload=''; _scnFront=(_scnFront==='scene2')?'scene':'scene2'; _scnReadySrc=_sceneSrc; try{ render(_lastPayload||p); }catch(e){} }; _back.onload=_rev; _back.onerror=function(){ _scenePreload=''; }; _back.setAttribute('data-src',_sceneSrc); _back.src=_sceneSrc; if(_back.complete && _back.naturalWidth>0) _rev(); setTimeout(function(){ if(_scenePreload===_sceneSrc) _rev(); }, 3000); } if(_front && _scnFront) _front.style.display='block'; return; } bgEl.className=''; bgEl.style.backgroundColor='#000'; bgEl.style.backgroundImage='none'; if(_front) _front.style.display='block'; if(_back) _back.style.display='none'; }
     else if(bg.bg_style==='blur'&&url){ bgEl.className='blur'; bgEl.style.backgroundColor='#000'; bgEl.style.backgroundImage='url("'+url+'")'; }
