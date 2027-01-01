@@ -1014,6 +1014,7 @@ public class MainActivity extends Activity {
         if (server == null) return;               // not ready yet; retried next read (lastPushedKey unchanged)
         if (key.equals(lastPushedKey)) return;    // already delivered to the display
         lastPushedKey = key;
+        artistRetries = 0;   // new track: allow artist-image re-checks again
         server.update(title, artist, album, "");  // show text immediately
         log("  -> sent to display: " + title + " - " + artist);
         resolveExec.execute(() -> {
@@ -1202,6 +1203,7 @@ public class MainActivity extends Activity {
     /** Ask the broker to COMPOSE the full render look for this now-playing (tier-gated,
      *  owner assets), then hand it to the display server. Per-song, but cheap (the broker
      *  composer makes no external calls). Failure leaves the last look (or minimal) in place. */
+    private int artistRetries = 0;
     private void refreshLook(String title, String artist, String album, String cover) {
         try {
             String payload = postLocalState(title, artist, album, cover);
@@ -1209,6 +1211,23 @@ public class MainActivity extends Activity {
                 if (server != null) server.setComposed(payload);
                 if (server != null) { String c = lastSettingsCode; server.setSettingsQr(c.isEmpty() ? "" : (BROKER + "/qr?s=" + c), c.isEmpty() ? "" : (BROKER + "/standalone/settings?s=" + c)); }
                 updateAutoOrder(payload);
+                // Artist-image cold miss: an artist mode is selected but Fanart/MusicBrainz was
+                // still warming server-side, so no images came back this pass. Re-check shortly
+                // (bounded) so the image lands in ~a second once the broker cache warms, instead
+                // of waiting out the cold lookup across look ticks. Reset on success / new track.
+                try {
+                    boolean artMode = payload.contains("\"art_mode\":\"artist\"") || payload.contains("\"art_mode\":\"rotate\"") || payload.contains("\"art_mode\":\"spotlight\"");
+                    boolean hasImgs = payload.contains("\"artist_image_urls\":[\"");
+                    if (artMode && !hasImgs) {
+                        if (artistRetries < 4 && poller != null && !poller.isShutdown()) {
+                            artistRetries++;
+                            final String ft=title, fa=artist, fal=album, fcv=cover;
+                            poller.schedule(() -> refreshLook(ft, fa, fal, fcv), 1500, TimeUnit.MILLISECONDS);
+                        }
+                    } else if (hasImgs) {
+                        artistRetries = 0;
+                    }
+                } catch (Exception _are) {}
             }
         } catch (Exception e) {
             log("  look compose error: " + e);
