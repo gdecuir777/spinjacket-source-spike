@@ -831,7 +831,9 @@ public class MainActivity extends Activity {
             if (artist.isEmpty()) artist = orEmpty(between(xml, "<title2>", "</title2>"));
             String album = orEmpty(between(xml, "<album>", "</album>"));
             if (album.isEmpty()) album = orEmpty(between(xml, "<title3>", "</title3>"));
-            return new String[]{"bluos", state, unescapeXml(title).trim(), unescapeXml(artist).trim(), unescapeXml(album).trim(), ""};
+            String bart = unescapeXml(orEmpty(between(xml, "<image>", "</image>")).trim());
+            if (!bart.isEmpty() && bart.startsWith("/")) bart = "http://" + ip + ":11000" + bart + (bart.contains("?") ? "&" : "?") + "followRedirects=1";
+            return new String[]{"bluos", state, unescapeXml(title).trim(), unescapeXml(artist).trim(), unescapeXml(album).trim(), bart};
         } catch (Exception be) { return null; }
     }
 
@@ -910,7 +912,7 @@ public class MainActivity extends Activity {
         if (np == null && (proto == null || proto.equals("bluos"))) {
             try {
                 String[] b = bluosNowPlaying(ip);
-                np = new String[]{b[0], b[1], b[2], "(bluos)", ""};
+                np = new String[]{b[0], b[1], b[2], "(bluos)", (b.length > 3) ? b[3] : ""};
                 state = "(bluos)";
                 proto = "bluos";
             } catch (Exception be) {
@@ -1180,7 +1182,11 @@ public class MainActivity extends Activity {
         try { bp = (long) (Double.parseDouble(orEmpty(between(xml, "<secs>", "</secs>")).trim()) * 1000.0); } catch (Exception e) {}
         try { bd = (long) (Double.parseDouble(orEmpty(between(xml, "<totlen>", "</totlen>")).trim()) * 1000.0); } catch (Exception e) {}
         lastPosMs = bp; lastDurMs = bd; lastPosWall = System.currentTimeMillis();
-        return new String[]{unescapeXml(title).trim(), unescapeXml(artist).trim(), unescapeXml(album).trim()};
+        // PC parity: BluOS serves its own cover via <image>; absolutize it exactly like the PC's
+        // bluos_get_now_playing so onTrack can fall back to it when the broker lookup misses.
+        String art = unescapeXml(orEmpty(between(xml, "<image>", "</image>")).trim());
+        if (!art.isEmpty() && art.startsWith("/")) art = "http://" + ip + ":11000" + art + (art.contains("?") ? "&" : "?") + "followRedirects=1";
+        return new String[]{unescapeXml(title).trim(), unescapeXml(artist).trim(), unescapeXml(album).trim(), art};
     }
 
     // ------------------------------------------------------------- HTTP util
