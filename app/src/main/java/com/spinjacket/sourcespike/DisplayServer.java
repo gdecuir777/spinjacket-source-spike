@@ -101,6 +101,23 @@ public class DisplayServer {
         this.rev++;
     }
 
+    // The link screen (/link): code + state for its page, and the logo it draws.
+    private volatile String linkHtml = "", linkCode = "", linkState = "connecting";
+    private volatile byte[] logoPng = new byte[0];
+    public void setLinkPage(String page, byte[] logo) { linkHtml = nz(page); if (logo != null) logoPng = logo; }
+    public void setLink(String code, String state) { linkCode = nz(code); linkState = nz(state); }
+
+    // Free version: no account token. Only the built-in Spinjacket slides are fetched.
+    private volatile boolean free = false;
+    public void setFree(boolean f) { free = f; }
+
+    // The jacket filter hid this song's cover: show the slideshow for the song, like the PC.
+    private volatile boolean hidden = false;
+    public synchronized void setHidden(boolean h) { if (h != hidden) { hidden = h; rev++; } }
+    public boolean hasLook() { return composed != null; }
+    public synchronized void clearLook() { composed = null; composedEq = false; composedArtistUrls = "[]"; composedArtistPending = false; settingsQr = ""; settingsUrl = ""; rev++; }
+    private boolean idle() { return hidden || (title.isEmpty() && artist.isEmpty()); }
+
     public DisplayServer(String html, Log log) {
         this.html = html != null ? html : "<html><body>no engine</body></html>";
         this.log = log;
@@ -134,7 +151,9 @@ public class DisplayServer {
 
     public synchronized void start() throws Exception {
         if (running) return;
-        ss = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
+        // Same address every launch, so the web view keeps its cached pictures. Any free port if it is taken.
+        try { ss = new ServerSocket(); ss.setReuseAddress(true); ss.bind(new java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), 47811), 50); }
+        catch (Exception busy) { ss = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")); }
         port = ss.getLocalPort();
         running = true;
         Thread t = new Thread(this::acceptLoop, "sj-display-server");
@@ -155,6 +174,7 @@ public class DisplayServer {
             this.composedArtistUrls = "[]";
             this.composedArtistPending = !nz(artist).isEmpty();
         }
+        if (!nz(title).equals(this.title) || !nz(artist).equals(this.artist)) hidden = false;   // a new song is judged on its own
         this.title = nz(title);
         this.artist = nz(artist);
         this.album = nz(album);
@@ -207,6 +227,13 @@ public class DisplayServer {
 
             if (path.equals("/localtv") || path.equals("/localtv/") || path.equals("/")) {
                 writeResponse(c, 200, "text/html; charset=utf-8", html.getBytes(StandardCharsets.UTF_8));
+            } else if (path.equals("/link")) {
+                writeResponse(c, 200, "text/html; charset=utf-8", linkHtml.getBytes(StandardCharsets.UTF_8));
+            } else if (path.equals("/link/state")) {
+                writeResponse(c, 200, "application/json; charset=utf-8", ("{\"code\":\"" + esc(linkCode) + "\",\"state\":\"" + esc(linkState)
+                        + "\",\"qr\":\"" + esc(linkCode.isEmpty() ? "" : brokerBase + "/qr?pair=" + linkCode) + "\"}").getBytes(StandardCharsets.UTF_8));
+            } else if (path.equals("/logo.png")) {
+                writeResponse(c, 200, "image/png", logoPng, "public, max-age=86400");
             } else if (path.equals("/localtv/state")) {
                 writeResponse(c, 200, "application/json; charset=utf-8",
                         stateJson(param(query, "since")).getBytes(StandardCharsets.UTF_8));
@@ -257,6 +284,8 @@ public class DisplayServer {
             else if (name.startsWith("slide:") || name.startsWith("pslide:") || name.startsWith("set:")) kind = name;   // idle/slideshow + content-set images (same R2 keys as the PC)
             if (kind != null) url = brokerBase + "/display/asset?token=" + URLEncoder.encode(token, "UTF-8") + "&kind=" + URLEncoder.encode(kind, "UTF-8");
         }
+        else if (free && !brokerBase.isEmpty() && (name.startsWith("slide:") || name.startsWith("pslide:")))
+            url = brokerBase + "/display/asset?free=1&kind=" + URLEncoder.encode(name, "UTF-8");
         if (url == null) {
             writeResponse(c, 404, "text/plain; charset=utf-8", "not found".getBytes(StandardCharsets.UTF_8));
             return;
@@ -289,7 +318,7 @@ public class DisplayServer {
     /** Standalone EQ feed for the #sjeq layer (/localtv/eq). No audio analyzer on the stick, so the
      *  bars animate (busy) whenever the EQ is enabled and music is playing, pulsing to the track BPM. */
     private String eqJson() {
-        boolean fallback = title.isEmpty() && artist.isEmpty();
+        boolean fallback = idle();
         boolean eqOn = composedEq && !fallback;
         return "{\"on\":" + eqOn + ",\"busy\":" + eqOn + ",\"color\":\"" + esc(composedEqColor)
                 + "\",\"bpm\":" + composedBpm + ",\"levels\":[]}";
@@ -297,7 +326,7 @@ public class DisplayServer {
 
     private String stateJson(String since) {
         long r = rev;
-        boolean fallback = title.isEmpty() && artist.isEmpty();
+        boolean fallback = idle();
         // EQ bars (decorative): the #sjeq layer polls /localtv/state for on/busy/color. The stick has
         // no audio analyzer, so drive it by play-state - animate (busy) whenever the EQ is enabled and
         // music is playing. Emitted in EVERY branch so it doesn't flicker between revision bumps.
@@ -326,13 +355,13 @@ public class DisplayServer {
             return "{\"build\":\"local\"," + eqFields + sqFields + "\"changed\":true,\"revision\":\"" + r + "\",\"payload\":" + look + "}";
         }
         // Fallback minimal payload (pre-binding or broker unreachable): still shows the
-        // cover on a blurred background so the stick is never blank.
+        // cover on a plain gradient so the stick is never blank. Unlinked = Free, so it carries the Powered by mark.
         String payload =
             "{" + nowPlayingJson() + "," +
-            "\"background\":{\"bg_style\":\"blur\"}," +
+            "\"background\":{\"bg_style\":\"gradient\",\"grad_color1\":\"#14243c\",\"grad_color2\":\"#05080f\"}," +
             "\"layout\":{\"art_size\":\"full\",\"art_position\":\"center\"}," +
             "\"text\":{\"show_track\":true,\"title_color\":\"#ffffff\",\"artist_color\":\"#cccccc\"}," +
-            "\"branding\":{\"show_logo\":true}," +
+            "\"branding\":{\"show_logo\":true,\"show_powered_by\":" + token.isEmpty() + "}," +
             "\"mode\":{\"display_mode\":\"standard\",\"showing_fallback\":" + fallback + "}}";
         return "{\"build\":\"local\"," + eqFields + sqFields + "\"changed\":true,\"revision\":\"" + r + "\",\"payload\":" + payload + "}";
     }

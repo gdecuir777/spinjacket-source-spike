@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item><shape><gradient android:type="radial" android:gradientRadius="900dp" android:centerX="0.5" android:centerY="0" android:startColor="#14243C" android:centerColor="#0A1120" android:endColor="#05080F"/></shape></item>
+    <item><bitmap android:src="@drawable/launch_logo" android:gravity="center"/></item>
+</layer-list>

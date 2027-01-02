@@ -1,8 +1,7 @@
 package com.spinjacket.sourcespike;
 
 import android.app.Activity;
-import android.content.ClipData;
-import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -12,24 +11,18 @@ import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.text.method.ScrollingMovementMethod;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
-import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
-import android.widget.EditText;
 import android.widget.FrameLayout;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
-import android.widget.Toast;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -52,38 +45,32 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 /**
- * SpinJacket standalone source spike -> standalone DISPLAY (tasks #231 + #232).
+ * Spinjacket for Fire TV. Opens, links to the owner's account, finds the Sonos and BluOS speakers by itself and shows
+ * what they play. No PC and no setup screen.
  *
- * Proves a Fire OS / Android device can, with NO PC, find a Sonos/BluOS player on
- * the LAN, read what is playing, resolve the cover on the BROKER (/resolve), and
- * render the real SpinJacket jacket full-screen.
- *
- * HOW: the device embeds a tiny localhost HTTP server (DisplayServer) that serves
- * the real /tv display engine (local_display.html, unchanged) at /localtv and feeds
- * it now-playing state at /localtv/state - exactly the contract the PC app's Flask
- * server uses. A WebView loads http://127.0.0.1:<port>/localtv; the LAN read loop
- * pushes title/artist + the broker-resolved cover into the server; the web engine
- * draws it. No PC anywhere.
- *
- * Read loop: once a speaker answers, its protocol (Sonos / BluOS) is remembered,
- * so a momentary timeout is treated as a RETRYABLE hiccup (keep the last track on
- * screen) rather than "not a speaker". Only a genuinely unreachable IP, or a long
- * run of failures, is reported. Press Back to return to the speaker list.
+ * HOW: a tiny localhost web server (DisplayServer) serves the shared display engine (local_display.html) at /localtv
+ * and feeds it /localtv/state, the same contract the PC app uses. A WebView draws it. The broker composes the look and
+ * picks the covers; this class reads the speakers, decides which room to follow, and owns the app shell:
+ *   launch   -> link screen (/link) until the TV is linked or the owner picks the Free version -> display
+ *   speakers -> remembered between launches, searched for at start and quietly again from time to time
+ *   Back     -> small menu. Menu button -> room picker (engine). Play/Pause five times -> diagnostics.
+ * Design notes: docs/DEV_NOTES.md in the spinjacket repo.
  */
 public class MainActivity extends Activity {
 
-    private FrameLayout root;
-    private TextView logView;
-    private ScrollView rootScroll;
-    private ImageView coverView;
-    private EditText ipField;
-    private LinearLayout speakerList;
+    private FrameLayout root;          // the physical screen
+    private FrameLayout stage;         // everything we draw; turned 90 degrees for a sideways-mounted TV
+    private TextView statusView;       // one quiet line at the bottom ("Looking for your speakers...")
+    private View menuView;             // the Back menu
+    private TextView diagView;         // hidden diagnostics
+    private final java.util.ArrayDeque<String> logLines = new java.util.ArrayDeque<>();
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private ScheduledExecutorService poller;
     private ScheduledFuture<?> pollTask;
     private WifiManager.MulticastLock multicastLock;
+    private ScheduledExecutorService finder;   // speaker search, its own thread so a scan never delays the music
 
     // BluOS discovers over mDNS/Bonjour (_musc._tcp), NOT the Sonos SSDP above.
     private NsdManager nsd;
@@ -94,22 +81,21 @@ public class MainActivity extends Activity {
 
     private WebView web;
     private DisplayServer server;
-    private volatile boolean displaying = false;
+    private volatile boolean displaying = false;   // the display is up (not the link screen)
+    private volatile boolean started = false;      // on screen right now (between onStart and onStop)
+    private volatile boolean ready = false;        // the local server is up
+    private volatile boolean free = false;         // the owner chose the Free version (no account)
+    private volatile int unlinked = 0;             // times in a row the broker said this TV is not linked
 
-    // The broker that resolves cover art (same endpoint the standalone stick uses).
-    private static final String BROKER = "https://connect.spinjacket.com";
+    private static final String BROKER = BuildConfig.BROKER;
 
     // Owner account binding (reuses the display pairing flow): token -> license ->
     // tier + the owner's R2 assets. Persisted so pairing happens once.
     private SharedPreferences prefs;
     private volatile String token = "";
     private volatile String deviceId = "";
-    private View pairView;                        // on-screen pairing-code overlay
     private volatile boolean pairing = false;
-    private static final int PAIR_CODE_ID = 0x5C0DE;   // programmatic view id for the code label
 
-    private volatile String currentIp = null;
-    private volatile String proto = null;     // "sonos" | "bluos" | null (unknown yet)
     private volatile String lastTrackKey = "";
     private volatile String lastPushedKey = "";   // last track actually DELIVERED to the display (self-heal)
     private volatile String lastTitle = "", lastArtist = "", lastAlbum = "", lastCover = "";   // for the live look-refresh
@@ -126,7 +112,6 @@ public class MainActivity extends Activity {
     private final ExecutorService resolveExec = Executors.newSingleThreadExecutor();
 
     // AUTO source: follow whichever discovered zone is playing (like the PC app's auto_source).
-    private volatile boolean autoMode = false;
     private volatile String autoActiveIp = null;                 // zone auto currently follows
     private final Map<String, String> protoByIp = new java.util.concurrent.ConcurrentHashMap<>(); // ip -> "sonos"/"bluos"
     // Auto source priority (from the broker-composed payload) + sticky-selection state (GDe 2026-12-23).
@@ -138,6 +123,11 @@ public class MainActivity extends Activity {
     private volatile String nowPlayingSource = "auto";
     private volatile long autoIdleSince = 0L;          // when the followed zone went quiet (grace timer)
     private static final long AUTO_GRACE_MS = 13000L;  // ride out a song gap before dropping (PC: 13s)
+    private static final long HOLD_MS = 6000L;         // nothing playing anywhere: keep the cover this long (PC idle_seconds: 6)
+    private static final long LOST_MS = 20000L;        // the speaker stopped answering (Wi-Fi hiccup): be more patient
+    private final Map<String, Integer> fails = new java.util.concurrent.ConcurrentHashMap<>();      // reads missed in a row
+    private final Map<String, Long> retryAt = new java.util.concurrent.ConcurrentHashMap<>();       // silent speaker: next time to try
+    private final Map<String, Long> lastSeen = new java.util.concurrent.ConcurrentHashMap<>();
     // Sonos-style zone prompt: follow ONE zone; ASK (never auto-switch) when another room also plays.
     private volatile boolean zonePrompt = false;
     private volatile String zonePromptSig = "";        // sorted playing IPs when last raised/dismissed
@@ -148,208 +138,293 @@ public class MainActivity extends Activity {
     private volatile String pendingZoneTarget = null;  // a surface's answer: an ip to follow, or "__keep__"
     private volatile String userChosenIp = null;       // zone the owner explicitly chose: follow it, ignore priority
     private volatile boolean menuOpen = false;          // true while the engine's speaker picker/prompt is showing (JS bridge)
-    private int consecFail = 0;
     private final Map<String, String> roomNames = new LinkedHashMap<>();
     private final SimpleDateFormat clock = new SimpleDateFormat("HH:mm:ss", Locale.US);
 
     private static final String AVT = "urn:schemas-upnp-org:service:AVTransport:1";
 
+    // ================================================================= app shell
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        setContentView(R.layout.activity_main);
-
-        root = findViewById(R.id.root);
-        logView = findViewById(R.id.log);
-        rootScroll = findViewById(R.id.rootScroll);
-        coverView = findViewById(R.id.cover);
-        ipField = findViewById(R.id.ipField);
-        speakerList = findViewById(R.id.speakerList);
-        logView.setMovementMethod(new ScrollingMovementMethod());
-
-        Button btnDiscover = findViewById(R.id.btnDiscover);
-        Button btnStop = findViewById(R.id.btnStop);
-        Button btnCopy = findViewById(R.id.btnCopy);
-        Button btnReadIp = findViewById(R.id.btnReadIp);
-
-        btnDiscover.setOnClickListener(v -> io.execute(this::discoverAll));
-        btnStop.setOnClickListener(v -> { stopPolling(); log("Stopped."); });
-        btnCopy.setOnClickListener(v -> copyLog());
-        btnReadIp.setOnClickListener(v -> {
-            String ip = ipField.getText().toString().trim();
-            if (ip.isEmpty()) { log("Type a speaker IP first."); return; }
-            readSpeaker(ip, roomNames.containsKey(ip) ? roomNames.get(ip) : ip);
-        });
-
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         prefs = getSharedPreferences("spinjacket", MODE_PRIVATE);
         token = nz(prefs.getString("sj_token", ""));
-        deviceId = nz(prefs.getString("sj_device_id", ""));
+        free = token.isEmpty() && prefs.getBoolean("sj_free", false);
 
-        btnDiscover.requestFocus();
-        log("Ready. Put this device on the SAME Wi-Fi as the speaker.");
-        log("Tap 'Discover' (finds Sonos via SSDP + BluOS via mDNS), then tap the speaker that's playing.");
+        root = new FrameLayout(this);          // transparent, so the branded launch picture stays until the display has drawn
+        stage = new FrameLayout(this);
+        root.addView(stage, fill());
+        setContentView(root);
+        android.graphics.Point px = new android.graphics.Point();
+        getWindowManager().getDefaultDisplay().getRealSize(px);
+        screenW = px.x; screenH = px.y;
+        root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (r - l > 0 && (r - l != screenW || b - t != screenH)) { screenW = r - l; screenH = b - t; ui.post(this::shapeStage); }
+        });
+        String look = nz(prefs.getString("sj_look", ""));
+        sideways = look.contains("\"is_portrait\":true");
+        shapeStage();
+        hideSystemUi();
 
-        startDisplayServer();
-
-        if (token.isEmpty()) {
-            startPairing();                 // bind this display to the owner's account
-        } else {
-            log("Account linked (this display is claimed).");
-        }
+        loadSpeakers();
+        makeWeb();
+        startDisplayServer(look);
     }
 
-    /** Load the /tv engine from assets and start the localhost server that feeds it. */
-    private void startDisplayServer() {
-        io.execute(() -> {
-            try {
-                String html;
-                try (InputStream is = getAssets().open("local_display.html")) {
-                    html = new String(readAll(is), "UTF-8");
-                }
-                server = new DisplayServer(html, this::log);
-                server.setZoneAnswerListener(t -> pendingZoneTarget = t);
-                server.start();
-                server.setBrokerAuth(BROKER, token);   // may be "" until pairing completes
-                primeLook();   // PC parity: fetch the composed look now so the idle fallback slideshow shows before the first song
-            } catch (Exception e) {
-                log("Display server failed to start: " + e);
+    private static FrameLayout.LayoutParams fill() {
+        return new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
+    }
+
+    private void makeWeb() {
+        web = new WebView(this);
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setMediaPlaybackRequiresUserGesture(false);
+        web.setBackgroundColor(0);   // see-through until the page paints: the launch picture shows instead of black
+        web.setWebViewClient(new WebViewClient() {
+            @Override public void onPageFinished(WebView v, String url) { if (url != null && url.startsWith("http://127.0.0.1")) v.setBackgroundColor(0xFF000000); }
+            @Override public void onReceivedError(WebView v, int code, String why, String url) { ui.postDelayed(MainActivity.this::showPage, 2000); }
+            // Low-memory sticks can kill the page's process. Without this the whole app dies with it.
+            @Override public boolean onRenderProcessGone(WebView v, android.webkit.RenderProcessGoneDetail d) {
+                log("display page was stopped by the system; starting it again");
+                stage.removeView(v); v.destroy(); menuOpen = false; makeWeb(); showPage();
+                return true;
             }
+        });
+        // Fire TV: the WebView must be focusable + hold focus, or D-pad key events never
+        // reach the page (so the zone-prompt chooser can't be navigated with the remote).
+        web.setFocusable(true);
+        web.setFocusableInTouchMode(true);
+        // Bridge so the engine can tell us when its speaker picker/prompt is open. We forward
+        // D-pad keys to the page in dispatchKeyEvent (below) because a Fire TV WebView does not
+        // reliably take D-pad focus, so relying on the page's own key listener alone is not enough.
+        web.addJavascriptInterface(new SJHost(), "SJHost");
+        stage.addView(web, 0, fill());
+    }
+
+    /** Load the display engine from assets and start the localhost server that feeds it. */
+    private void startDisplayServer(final String look) {
+        io.execute(() -> {
+            for (int attempt = 0; server == null && attempt < 20; attempt++) {
+                try {
+                    DisplayServer d = new DisplayServer(asset("local_display.html"), this::log);
+                    d.setLinkPage(asset("link.html"), assetBytes("logo.png"));
+                    d.setZoneAnswerListener(t -> pendingZoneTarget = t);
+                    d.setBrokerAuth(BROKER, token);   // may be "" until linking completes
+                    d.setFree(free);
+                    if (!look.isEmpty() && (free || !token.isEmpty())) d.setComposed(look, "");   // last known look, so a start without internet still looks right
+                    d.start();
+                    server = d;
+                } catch (Exception e) {
+                    log("Display server failed to start: " + e);
+                    try { Thread.sleep(1500); } catch (InterruptedException ie) { return; }
+                }
+            }
+            ui.post(() -> { ready = true; showPage(); wake(); });
         });
     }
 
-    // ---------------------------------------------------- owner account binding
-    /** Reuse the display pairing flow: ask the broker for a code, show it, and poll
-     *  until the owner claims it in the portal. On success persist the token and wire
-     *  it into the display server (tier + the owner's R2 assets then apply). */
+    private String asset(String name) throws Exception { return new String(assetBytes(name), "UTF-8"); }
+    private byte[] assetBytes(String name) throws Exception { try (InputStream is = getAssets().open(name)) { return readAll(is); } }
+
+    /** The one place that decides what is on screen: the link screen, or the display. */
+    private void showPage() {
+        if (!ready || server == null || web == null) return;
+        displaying = free || !token.isEmpty();
+        web.loadUrl("http://127.0.0.1:" + server.getPort() + (displaying ? "/localtv" : "/link"));
+        web.requestFocus();
+        hideSystemUi();
+    }
+
+    /** Start everything that should only run while we are on screen. Safe to call twice. */
+    private void wake() {
+        if (!ready || !started) return;
+        startPolling();
+        startFinder();
+        primeLook();
+        if (!displaying) startPairing();
+    }
+
+    // ---------------------------------------------------- linking to an account
+    /** Ask the broker for a code, show it, and wait until the owner enters it. A code lasts 15 minutes, so a new one
+     *  replaces it before that; with no internet it keeps trying. */
     private void startPairing() {
         if (pairing) return;
         pairing = true;
-        io.execute(() -> {
-            try {
-                String res = httpPostJson(BROKER + "/display/pair", "{}", 15000);
-                String did = between(res, "\"device_id\":\"", "\"");
-                String code = between(res, "\"code\":\"", "\"");
-                if (did == null || code == null) { log("Pairing: broker did not return a code."); pairing = false; return; }
-                deviceId = did;
-                prefs.edit().putString("sj_device_id", deviceId).apply();
-                log("Pairing code: " + code + "  (claim it in your Spinjacket portal)");
-                final String fcode = code;
-                ui.post(() -> showPairView(fcode));
-                long deadline = System.currentTimeMillis() + 15 * 60 * 1000L;   // broker code TTL
-                while (pairing && System.currentTimeMillis() < deadline) {
-                    try { Thread.sleep(3000); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
-                    String st = httpGet(BROKER + "/display/pair-status?device_id=" + URLEncoder.encode(deviceId, "UTF-8"), 10000);
-                    if (st != null && st.contains("\"paired\":true")) {
-                        String tok = between(st, "\"token\":\"", "\"");
-                        if (tok != null && !tok.isEmpty()) {
-                            token = tok;
-                            prefs.edit().putString("sj_token", token).apply();
-                            if (server != null) server.setBrokerAuth(BROKER, token);
-                            primeLook();   // PC parity: prime the composed look so idle fallback shows before the first song
-                            log("Account linked. This display is now claimed.");
-                            ui.post(this::hidePairView);
-                            break;
-                        }
-                    }
+        final DisplayServer d = server;
+        d.setLink("", "connecting");
+        Thread th = new Thread(() -> {
+            while (pairing) {
+                String did = null;
+                long until = 0;
+                try {
+                    String res = httpPostJson(BROKER + "/display/pair", "{}", 15000);
+                    did = between(res, "\"device_id\":\"", "\"");
+                    String code = between(res, "\"code\":\"", "\"");
+                    if (did == null || code == null) throw new Exception("no code in the answer");
+                    until = System.currentTimeMillis() + 14 * 60 * 1000L;
+                    d.setLink(code, "ready");
+                    log("Link code: " + code);
+                } catch (Exception e) {
+                    d.setLink("", "offline");
+                    log("Link code: " + e);
+                    nap(5000);
+                    continue;
                 }
-            } catch (Exception e) {
-                log("Pairing error: " + e);
-            } finally {
-                pairing = false;
+                while (pairing && System.currentTimeMillis() < until) {
+                    nap(3000);
+                    try {
+                        String st = httpGet(BROKER + "/display/pair-status?device_id=" + URLEncoder.encode(did, "UTF-8"), 10000);
+                        String tok = st.contains("\"paired\":true") ? between(st, "\"token\":\"", "\"") : null;
+                        if (tok != null && !tok.isEmpty() && pairing) { pairing = false; linked(tok); }
+                    } catch (Exception e) { /* a missed check: ask again in 3 seconds */ }
+                }
             }
-        });
+        }, "sj-link");
+        th.setDaemon(true);
+        th.start();
     }
 
-    /** Full-screen overlay showing the pairing code + how to claim it. 'Skip' proceeds
-     *  unbound (basic display: no owner branding/tier, minimal look). */
-    private void showPairView(String code) {
-        if (pairView == null) {
-            LinearLayout v = new LinearLayout(this);
-            v.setOrientation(LinearLayout.VERTICAL);
-            v.setGravity(Gravity.CENTER);
-            v.setBackgroundColor(0xFF0b0b12);
-            v.setPadding(48, 48, 48, 48);
+    private static void nap(long ms) { try { Thread.sleep(ms); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); } }
 
-            TextView t1 = new TextView(this);
-            t1.setText("Link this display to your Spinjacket account");
-            t1.setTextColor(0xFFFFFFFF);
-            t1.setTextSize(22);
-            t1.setGravity(Gravity.CENTER);
-
-            TextView tCode = new TextView(this);
-            tCode.setId(PAIR_CODE_ID);
-            tCode.setText(code);
-            tCode.setTextColor(0xFF00E5FF);
-            tCode.setTextSize(64);
-            tCode.setGravity(Gravity.CENTER);
-            tCode.setPadding(0, 32, 0, 32);
-
-            TextView t2 = new TextView(this);
-            t2.setText("In your Spinjacket owner portal, open Displays, choose Add a screen, and enter this code.");
-            t2.setTextColor(0xFFBBBBBB);
-            t2.setTextSize(16);
-            t2.setGravity(Gravity.CENTER);
-
-            Button skip = new Button(this);
-            skip.setText("Skip for now (basic display)");
-            skip.setOnClickListener(x -> { pairing = false; hidePairView(); log("Skipped account link (basic display)."); });
-
-            v.addView(t1);
-            v.addView(tCode);
-            v.addView(t2);
-            v.addView(skip);
-            pairView = v;
-            root.addView(pairView, new FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        } else {
-            TextView tCode = pairView.findViewById(PAIR_CODE_ID);
-            if (tCode != null) tCode.setText(code);
-            pairView.setVisibility(View.VISIBLE);
-        }
-        pairView.bringToFront();
+    private void linked(String tok) {
+        token = tok; free = false; unlinked = 0;
+        prefs.edit().putString("sj_token", tok).remove("sj_free").remove("sj_look").apply();
+        keptLook = "";
+        server.setBrokerAuth(BROKER, tok); server.setFree(false); server.clearLook();
+        lastPushedKey = "";          // show the song that is playing right away
+        log("Linked to an account.");
+        primeLook();
+        ui.post(this::showPage);
     }
 
-    private void hidePairView() {
-        if (pairView != null) pairView.setVisibility(View.GONE);
+    /** The owner picked the Free version: no account, Free features, Powered by Spinjacket. */
+    private void useFree() {
+        pairing = false; free = true;
+        prefs.edit().putBoolean("sj_free", true).apply();
+        server.setFree(true); server.clearLook(); lastPushedKey = ""; freeLookAt = 0;
+        log("Using the Free version.");
+        primeLook();
+        showPage();
     }
 
-    /** Layer the full-screen web display OVER the picker. No Activity recreate, so the
-     *  display server AND the on-screen log survive switching speakers. */
-    private void showDisplay() {
-        if (server == null || server.getPort() < 0) {
-            log("Display server not ready yet; try again in a second.");
-            return;
-        }
+    /** The owner removed this screen from the account (or asked to link from the Free version): back to the link screen. */
+    private void wasUnlinked() {
+        if (++unlinked < 2) return;      // one odd answer must not sign a venue's TV out
+        log("This TV is no longer linked.");
+        ui.post(this::toLinkScreen);
+    }
+    private void toLinkScreen() {
+        token = ""; free = false; unlinked = 0; lastSettingsCode = ""; keptLook = "";
+        prefs.edit().remove("sj_token").remove("sj_free").remove("sj_look").apply();
+        server.setBrokerAuth(BROKER, ""); server.setFree(false); server.clearLook();
+        sideways = false; shapeStage(); hideMenu(); hideStatus();
+        showPage();
+        startPairing();
+    }
+
+    // ------------------------------------------------------------ the look we keep
+    private volatile String keptLook = "";
+    /** Remember the look (not the song) so a cold start without internet still shows the owner's design, and turn the
+     *  picture when the owner switches between landscape and portrait. */
+    private void keepLook(String payload) {
+        int i = payload.indexOf("\"now_playing\":{"), e = (i < 0) ? -1 : payload.indexOf("}", i);
+        String look = (e > i && i >= 0) ? payload.substring(0, i) + "\"now_playing\":{}" + payload.substring(e + 1) : payload;
+        if (look.equals(keptLook)) return;
+        keptLook = look;
+        prefs.edit().putString("sj_look", look).apply();
+        final boolean p = look.contains("\"is_portrait\":true");
+        ui.post(() -> { if (p != sideways) { sideways = p; shapeStage(); } });
+    }
+
+    private volatile int screenW = 1920, screenH = 1080;
+    private volatile boolean sideways = false;
+    /** A Fire TV always sends a wide picture, even to a TV mounted on its side. So for Portrait we draw a tall picture
+     *  and turn it. A device that is really tall already needs no turning. */
+    private void shapeStage() {
+        boolean turn = sideways && screenW > screenH;
+        FrameLayout.LayoutParams lp = turn ? new FrameLayout.LayoutParams(screenH, screenW, Gravity.CENTER) : fill();
+        stage.setLayoutParams(lp);
+        stage.setRotation(turn ? (prefs.getBoolean("sj_flip", false) ? 270 : 90) : 0);
+    }
+
+    // ------------------------------------------------------------ status line + Back menu
+    private final Runnable statusOff = this::hideStatus;
+    private void status(final String msg, final long ms) {
         ui.post(() -> {
-            if (web == null) {
-                web = new WebView(this);
-                WebSettings s = web.getSettings();
-                s.setJavaScriptEnabled(true);
-                s.setDomStorageEnabled(true);
-                s.setMediaPlaybackRequiresUserGesture(false);
-                web.setWebViewClient(new WebViewClient());
-                web.setBackgroundColor(0xFF000000);
-                // Fire TV: the WebView must be focusable + hold focus, or D-pad key events never
-                // reach the page (so the zone-prompt chooser can't be navigated with the remote).
-                web.setFocusable(true);
-                web.setFocusableInTouchMode(true);
-                // Bridge so the engine can tell us when its speaker picker/prompt is open. We forward
-                // D-pad keys to the page in dispatchKeyEvent (below) because a Fire TV WebView does not
-                // reliably take D-pad focus, so relying on the page's own key listener alone is not enough.
-                web.addJavascriptInterface(new SJHost(), "SJHost");
-                root.addView(web, new FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+            if (!displaying) return;
+            if (statusView == null) {
+                statusView = new TextView(this);
+                statusView.setTextColor(0xFFEAF2FB); statusView.setTextSize(16); statusView.setPadding(dp(18), dp(11), dp(18), dp(11));
+                statusView.setBackground(box(0xE60D1626, 0xFF22304A, 12));
+                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+                lp.setMargins(dp(48), 0, dp(48), dp(36));
+                stage.addView(statusView, lp);
             }
-            rootScroll.setVisibility(View.GONE);
-            web.setVisibility(View.VISIBLE);
-            web.bringToFront();
-            web.requestFocus();   // give the Fire TV remote's D-pad to the page
-            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-            hideSystemUi();
-            displaying = true;
-            web.loadUrl("http://127.0.0.1:" + server.getPort() + "/localtv");
-            log("Showing full-screen display. Press Back to return to the speaker list.");
+            statusView.setText(msg); statusView.setVisibility(View.VISIBLE);
+            ui.removeCallbacks(statusOff);
+            if (ms > 0) ui.postDelayed(statusOff, ms);
         });
+    }
+    private void hideStatus() { ui.removeCallbacks(statusOff); if (statusView != null) statusView.setVisibility(View.GONE); }
+
+    private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+    private android.graphics.drawable.GradientDrawable box(int fill, int line, int radius) {
+        android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable();
+        g.setColor(fill); g.setStroke(Math.max(1, dp(1)), line); g.setCornerRadius(dp(radius));
+        return g;
+    }
+    private Button menuButton(String text, Runnable go) {
+        Button b = new Button(this);
+        b.setText(text); b.setAllCaps(false); b.setTextSize(17); b.setGravity(Gravity.CENTER_VERTICAL | Gravity.START); b.setPadding(dp(18), 0, dp(18), 0);
+        b.setStateListAnimator(null);
+        android.graphics.drawable.StateListDrawable d = new android.graphics.drawable.StateListDrawable();
+        d.addState(new int[]{android.R.attr.state_focused}, box(0xFF2BB6E6, 0xFF2BB6E6, 10));
+        d.addState(new int[]{android.R.attr.state_pressed}, box(0xFF2BB6E6, 0xFF2BB6E6, 10));
+        d.addState(new int[]{}, box(0xFF0C1522, 0xFF22304A, 10));
+        b.setBackground(d);
+        b.setTextColor(new android.content.res.ColorStateList(new int[][]{{android.R.attr.state_focused}, {}}, new int[]{0xFF04121A, 0xFFEAF2FB}));
+        b.setOnClickListener(v -> go.run());
+        return b;
+    }
+
+    private void showMenu() {
+        hideMenu();
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(box(0xFF111A2B, 0xFF22304A, 16));
+        card.setPadding(dp(24), dp(20), dp(24), dp(16));
+        TextView t = new TextView(this);
+        t.setText("Spinjacket"); t.setTextColor(0xFF2BB6E6); t.setTextSize(21); t.setPadding(dp(2), 0, 0, dp(12));
+        card.addView(t);
+        java.util.List<Button> bs = new java.util.ArrayList<>();
+        bs.add(menuButton("Back to the music", this::hideMenu));
+        bs.add(menuButton("Choose a room", () -> { hideMenu(); pageKey(KeyEvent.KEYCODE_MENU); }));
+        if (free) bs.add(menuButton("Link this TV to my account", this::toLinkScreen));
+        if (sideways && screenW > screenH) bs.add(menuButton("Turn the picture the other way", () -> { prefs.edit().putBoolean("sj_flip", !prefs.getBoolean("sj_flip", false)).apply(); shapeStage(); }));
+        bs.add(menuButton(autostartText(), () -> { }));
+        final Button auto = bs.get(bs.size() - 1);
+        auto.setOnClickListener(v -> { prefs.edit().putBoolean("sj_autostart", !prefs.getBoolean("sj_autostart", true)).apply(); auto.setText(autostartText()); });
+        bs.add(menuButton("Close Spinjacket", this::finish));
+        for (Button b : bs) { LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(340), dp(48)); lp.setMargins(0, dp(4), 0, dp(4)); card.addView(b, lp); }
+        TextView v = new TextView(this);
+        v.setText((free ? "Free version" : "Linked to your account") + "  \u00b7  " + BuildConfig.VERSION_NAME); v.setTextColor(0xFF8FB0CC); v.setTextSize(13); v.setPadding(dp(2), dp(8), 0, 0);
+        card.addView(v);
+        FrameLayout shade = new FrameLayout(this);
+        shade.setBackgroundColor(0xB3000000);
+        shade.addView(card, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        stage.addView(shade, fill());
+        menuView = shade;
+        web.setFocusable(false);          // or the page underneath keeps the remote
+        bs.get(0).setFocusableInTouchMode(true); bs.get(0).requestFocus();
+    }
+    private String autostartText() { return "Start when the TV turns on: " + (prefs.getBoolean("sj_autostart", true) ? "On" : "Off"); }
+    private void hideMenu() {
+        if (menuView == null) return;
+        stage.removeView(menuView); menuView = null;
+        web.setFocusable(true); web.setFocusableInTouchMode(true); web.requestFocus();
     }
 
     /** JS bridge: the engine calls SJHost.onMenuState(open) when its speaker picker/prompt shows or hides. */
@@ -359,48 +434,58 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Fire TV remote support. A Fire TV WebView does not reliably hold D-pad focus, so the page's own
+     * Fire TV remote. A Fire TV WebView does not reliably hold D-pad focus, so the page's own
      * keydown listener often never fires. We intercept the remote here and forward the raw Android
      * keycode into the engine (window.__sjKey), which opens / navigates / selects the speaker picker.
-     * SELECT on the idle display opens the picker; while it is open we consume nav keys so the remote
-     * drives the list; BACK closes the picker when open and otherwise falls through to the normal exit.
+     * While the picker is open we consume nav keys so the remote drives the list; BACK closes it.
+     * With nothing open BACK shows the small menu. On the link screen OK chooses the Free version.
      */
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
-        if (web != null && displaying && event.getAction() == KeyEvent.ACTION_DOWN) {
-            int kc = event.getKeyCode();
-            switch (kc) {
-                case KeyEvent.KEYCODE_DPAD_UP:
-                case KeyEvent.KEYCODE_DPAD_DOWN:
-                case KeyEvent.KEYCODE_DPAD_LEFT:
-                case KeyEvent.KEYCODE_DPAD_RIGHT:
-                case KeyEvent.KEYCODE_DPAD_CENTER:
-                case KeyEvent.KEYCODE_ENTER:
-                case KeyEvent.KEYCODE_BUTTON_A: {
-                    final int code = kc;
-                    ui.post(() -> { if (web != null) web.evaluateJavascript(
-                            "window.__sjKey&&window.__sjKey(" + code + ")", null); });
-                    // Always forward (harmless when the picker is closed), but consume only while it is
-                    // open, so SELECT/arrows keep their normal behavior on the idle display and the exit
-                    // dialog is not hijacked.
-                    return menuOpen;
-                }
-                case KeyEvent.KEYCODE_MENU: {
-                    // MENU opens the on-demand speaker picker (pick any speaker, even idle ones).
-                    ui.post(() -> { if (web != null) web.evaluateJavascript(
-                            "window.__sjKey&&window.__sjKey(" + KeyEvent.KEYCODE_MENU + ")", null); });
-                    return true;
-                }
-                case KeyEvent.KEYCODE_BACK:
-                    if (menuOpen) {
-                        ui.post(() -> { if (web != null) web.evaluateJavascript(
-                                "window.__sjKey&&window.__sjKey(" + KeyEvent.KEYCODE_BACK + ")", null); });
-                        return true;   // close the picker; don't exit the display
-                    }
-                    break;             // nothing open -> normal Back (return to speaker list)
-            }
+        int kc = event.getKeyCode();
+        if (event.getAction() != KeyEvent.ACTION_DOWN) return (kc == KeyEvent.KEYCODE_BACK) || super.dispatchKeyEvent(event);
+        if (kc == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE && event.getRepeatCount() == 0) {   // five times within 4 seconds: diagnostics
+            long n = System.currentTimeMillis();
+            if (n - ppFirst > 4000) { ppFirst = n; ppCount = 0; }
+            if (++ppCount >= 5) { ppCount = 0; showDiag(diagView == null); }
         }
-        return super.dispatchKeyEvent(event);
+        if (kc == KeyEvent.KEYCODE_BACK) {
+            if (event.getRepeatCount() > 0) return true;
+            if (diagView != null) showDiag(false);
+            else if (menuView != null) hideMenu();
+            else if (menuOpen) pageKey(kc);        // close the picker; don't leave the display
+            else if (displaying) showMenu();
+            else finish();                         // link screen
+            return true;
+        }
+        if (menuView != null) return super.dispatchKeyEvent(event);   // its buttons handle the remote
+        boolean ok = kc == KeyEvent.KEYCODE_DPAD_CENTER || kc == KeyEvent.KEYCODE_ENTER || kc == KeyEvent.KEYCODE_BUTTON_A;
+        if (!displaying) { if (ok && ready && event.getRepeatCount() == 0) { useFree(); return true; } return super.dispatchKeyEvent(event); }
+        switch (kc) {
+            case KeyEvent.KEYCODE_DPAD_UP:
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+            case KeyEvent.KEYCODE_DPAD_CENTER:
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_BUTTON_A: {
+                // Always forward (harmless when the picker is closed), but consume only while it is open.
+                pageKey(kc);
+                return menuOpen;
+            }
+            case KeyEvent.KEYCODE_MENU:
+                // MENU opens the on-demand speaker picker (pick any speaker, even idle ones).
+                pageKey(kc);
+                return true;
+            default:
+                return super.dispatchKeyEvent(event);
+        }
+    }
+    private long ppFirst = 0;
+    private int ppCount = 0;
+
+    private void pageKey(final int code) {
+        ui.post(() -> { if (web != null) web.evaluateJavascript("window.__sjKey&&window.__sjKey(" + code + ")", null); });
     }
 
     private void hideSystemUi() {
@@ -413,91 +498,159 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
     }
 
+    /** On screen: read the speakers and talk to the broker. Off screen: stop, so nothing runs behind other apps. */
     @Override
-    public void onBackPressed() {
-        if (displaying) {
-            displaying = false;
-            stopPolling();
-            ui.post(() -> {
-                if (web != null) web.setVisibility(View.GONE);
-                rootScroll.setVisibility(View.VISIBLE);
-                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-            });
-            log("Stopped reading. Back to the speaker list.");
-            return;
-        }
-        super.onBackPressed();
+    protected void onStart() {
+        super.onStart();
+        started = true;
+        if (web != null) { web.onResume(); web.resumeTimers(); }
+        hideSystemUi();
+        wake();
     }
+
+    @Override
+    protected void onStop() {
+        started = false; pairing = false;
+        stopPolling();
+        stopFinder();
+        if (web != null) web.onPause();
+        super.onStop();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean on) { super.onWindowFocusChanged(on); if (on) hideSystemUi(); }
 
     @Override
     protected void onDestroy() {
+        pairing = false;
         stopPolling();
-        stopBluosDiscovery();
+        stopFinder();
         if (server != null) { server.stop(); server = null; }
         io.shutdownNow();
         resolveExec.shutdownNow();
-        releaseMulticast();
+        ui.removeCallbacksAndMessages(null);
+        if (web != null) { stage.removeView(web); web.destroy(); web = null; }
         super.onDestroy();
     }
 
-    // ---------------------------------------------------------------- logging
+    // ---------------------------------------------------------------- diagnostics
     private void log(final String msg) {
-        final String line = "[" + clock.format(new Date()) + "] " + msg + "\n";
-        ui.post(() -> {
-            logView.append(line);
-            rootScroll.post(() -> rootScroll.fullScroll(ScrollView.FOCUS_DOWN));
-        });
+        final String line = "[" + clock.format(new Date()) + "] " + msg;
+        android.util.Log.i("Spinjacket", msg);
+        synchronized (logLines) { logLines.add(line); while (logLines.size() > 200) logLines.poll(); }
+        ui.post(() -> { if (diagView != null) fillDiag(); });
     }
-
-    private void copyLog() {
-        try {
-            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-            cm.setPrimaryClip(ClipData.newPlainText("spike-log", logView.getText().toString()));
-            Toast.makeText(this, "Log copied to clipboard", Toast.LENGTH_SHORT).show();
-        } catch (Exception e) {
-            log("Copy failed: " + e);
-        }
+    private void fillDiag() {
+        StringBuilder b = new StringBuilder("Spinjacket " + BuildConfig.VERSION_NAME + "   screen " + screenW + "x" + screenH + "   " + (free ? "Free" : token.isEmpty() ? "not linked" : "linked")
+                + "   following " + (autoActiveIp == null ? "nothing" : roomFor(autoActiveIp)) + "\n");
+        synchronized (roomNames) { for (Map.Entry<String, String> e : roomNames.entrySet()) b.append("  ").append(e.getValue()).append("  ").append(e.getKey()).append("  ").append(nz(protoByIp.get(e.getKey()))).append(fails.containsKey(e.getKey()) ? "  (not answering)" : "").append('\n'); }
+        synchronized (logLines) { int skip = Math.max(0, logLines.size() - 22), i = 0; for (String s : logLines) if (i++ >= skip) b.append(clip(s, 150)).append('\n'); }
+        diagView.setText(b);
+    }
+    private void showDiag(boolean on) {
+        if (!on) { if (diagView != null) { stage.removeView(diagView); diagView = null; } return; }
+        diagView = new TextView(this);
+        diagView.setBackgroundColor(0xE6000000); diagView.setTextColor(0xFFB8E6F5); diagView.setTextSize(12); diagView.setTypeface(android.graphics.Typeface.MONOSPACE);
+        diagView.setPadding(dp(40), dp(28), dp(40), dp(28));
+        stage.addView(diagView, fill());
+        fillDiag();
     }
 
     // ------------------------------------------------------------- discovery
-    /** Kick BOTH discovery paths: BluOS over mDNS (async) + Sonos over SSDP (blocking ~3s). */
-    private void discoverAll() {
-        synchronized (roomNames) { roomNames.clear(); }
-        protoByIp.clear();
-        ui.post(() -> speakerList.removeAllViews());
+    /** Look for speakers now, and quietly again later: often while there are none, rarely once there are. Speakers that are
+     *  already known are never dropped by a search, so the music on screen is not disturbed. */
+    private synchronized void startFinder() {
+        stopFinder();
+        final ScheduledExecutorService f = Executors.newSingleThreadScheduledExecutor();
+        finder = f;
+        f.execute(() -> search(f));
+    }
+    private synchronized void stopFinder() {
+        if (finder != null) { finder.shutdownNow(); finder = null; }
+        stopBluosDiscovery();
+        releaseMulticast();
+    }
+    private synchronized void searchNow() { log("Looking for speakers (asked from the phone)."); if (started) startFinder(); }
+
+    private void search(ScheduledExecutorService me) {
+        int before;
+        synchronized (roomNames) { before = roomNames.size(); }
+        if (before == 0) status("Looking for your speakers...", 0);
         acquireMulticast();                 // held for the whole window (SSDP + mDNS)
-        startBluosDiscovery();              // BluOS via mDNS (_musc._tcp), async
-        discoverSonosScan();                // Sonos via SSDP, blocks ~3s
-        startAuto();                        // auto-follow whichever zone is playing (manual tap locks to one)
-        ui.postDelayed(() -> {
+        try {
+            startBluosDiscovery();          // BluOS via mDNS (_musc._tcp), async
+            discoverSonosScan();            // Sonos via SSDP, blocks ~3s
+            try { Thread.sleep(8000); } catch (InterruptedException ie) { return; }   // mDNS answers take a few seconds more
+        } finally {
             stopBluosDiscovery();
             releaseMulticast();
-            synchronized (roomNames) {
-                if (roomNames.isEmpty())
-                    log("No players found. Type the speaker IP + 'Read IP' to test a known device.");
-            }
-        }, 12000);                          // keep mDNS listening a few more seconds, then close the window
+        }
+        forgetLostSpeakers();
+        int now;
+        String names;
+        synchronized (roomNames) { now = roomNames.size(); names = android.text.TextUtils.join(", ", roomNames.values()); }
+        if (now == 0) status("No Sonos or BluOS speakers found yet. Check that this TV and your speakers are on the same Wi-Fi. Still looking...", 0);
+        else if (before == 0 && autoActiveIp == null) status("Found " + clip(names, 90) + ". Play some music.", 12000);
+        try { me.schedule(() -> search(me), now == 0 ? 5 : 120, TimeUnit.SECONDS); } catch (RuntimeException closed) { }
     }
 
-    /** Add a discovered speaker once (thread-safe: SSDP runs on one thread, mDNS callbacks on another). */
+    /** Add a discovered speaker, or note that a known one is still there (SSDP and mDNS answer on different threads). */
     private void addSpeaker(String ip, String name, String kind) {
+        String pr = kind.toLowerCase(Locale.US).contains("blu") ? "bluos" : "sonos";
+        lastSeen.put(ip, System.currentTimeMillis());
+        retryAt.remove(ip);
         synchronized (roomNames) {
-            if (roomNames.containsKey(ip)) return;
+            if (name.equals(roomNames.get(ip)) && pr.equals(protoByIp.get(ip))) return;
+            // The router gave a speaker a new address: same name, same kind, and the old address has gone quiet.
+            java.util.Iterator<Map.Entry<String, String>> it = roomNames.entrySet().iterator();
+            while (it.hasNext()) { Map.Entry<String, String> e = it.next(); if (!e.getKey().equals(ip) && e.getValue().equals(name) && pr.equals(protoByIp.get(e.getKey())) && fails.containsKey(e.getKey())) { it.remove(); protoByIp.remove(e.getKey()); } }
+            protoByIp.put(ip, pr);
             roomNames.put(ip, name);
         }
-        protoByIp.put(ip, kind.toLowerCase(Locale.US).contains("blu") ? "bluos" : "sonos");
-        log("  found (" + kind + "): " + name + "  (" + ip + ")");
-        addSpeakerButton(ip, name);
+        log("Found " + name + " (" + kind + ", " + ip + ")");
+        saveSpeakers();
+    }
+
+    private void noteOk(String ip) { fails.remove(ip); retryAt.remove(ip); lastSeen.put(ip, System.currentTimeMillis()); }
+    /** A speaker that is switched off costs seconds every time we wait for it, so after three misses try it only twice a minute. */
+    private void noteFail(String ip) {
+        Long again = retryAt.get(ip);
+        if (again != null && System.currentTimeMillis() < again) return;
+        Integer n = fails.get(ip);
+        fails.put(ip, n == null ? 1 : n + 1);
+        if (n != null && n >= 2) retryAt.put(ip, System.currentTimeMillis() + 30000L);
+    }
+    /** Gone for a day and not answering: stop listing it. */
+    private void forgetLostSpeakers() {
+        boolean cut = false;
+        synchronized (roomNames) {
+            java.util.Iterator<String> it = roomNames.keySet().iterator();
+            while (it.hasNext()) { String ip = it.next(); Long t = lastSeen.get(ip); if (fails.containsKey(ip) && t != null && System.currentTimeMillis() - t > 86400000L) { it.remove(); protoByIp.remove(ip); fails.remove(ip); cut = true; } }
+        }
+        if (cut) saveSpeakers();
+    }
+
+    /** Speakers are remembered so music shows seconds after a power cut, before the first search is done. */
+    private void saveSpeakers() {
+        StringBuilder b = new StringBuilder();
+        synchronized (roomNames) { for (Map.Entry<String, String> e : roomNames.entrySet()) b.append(e.getKey()).append('\t').append(nz(protoByIp.get(e.getKey()))).append('\t').append(e.getValue().replace('\t', ' ').replace('\n', ' ')).append('\n'); }
+        prefs.edit().putString("sj_speakers", b.toString()).apply();
+    }
+    private void loadSpeakers() {
+        for (String l : nz(prefs.getString("sj_speakers", "")).split("\n")) {
+            String[] p = l.split("\t", 3);
+            if (p.length == 3 && !p[0].isEmpty()) { roomNames.put(p[0], p[2]); protoByIp.put(p[0], p[1]); lastSeen.put(p[0], System.currentTimeMillis()); }
+        }
     }
 
     private void discoverSonosScan() {
-        log("Sonos: SSDP scan (3s) ...");
+        java.util.Set<String> seen = new java.util.HashSet<>();
         try {
             DatagramSocket sock = new DatagramSocket();
             sock.setReuseAddress(true);
             sock.setSoTimeout(800);
             sock.setBroadcast(true);
-            InetAddress group = InetAddress.getByName("239.255.255.250");
+            InetAddress group = InetAddress.getByName(BuildConfig.SSDP_HOST);
             String search =
                     "M-SEARCH * HTTP/1.1\r\n" +
                     "HOST: 239.255.255.250:1900\r\n" +
@@ -516,10 +669,9 @@ public class MainActivity extends Activity {
                     String reply = new String(resp.getData(), 0, resp.getLength(), "UTF-8");
                     if (reply.contains("Sonos") || reply.toLowerCase(Locale.US).contains("zoneplayer")) {
                         String ip = resp.getAddress().getHostAddress();
-                        if (!roomNames.containsKey(ip)) {
-                            String room = sonosRoomName(ip);
-                            addSpeaker(ip, room, "Sonos");
-                        }
+                        if (!seen.add(ip)) continue;           // each speaker answers every copy of the question
+                        String room = sonosRoomName(ip);
+                        if (room != null) addSpeaker(ip, room, "Sonos");
                     }
                 } catch (java.net.SocketTimeoutException ste) { /* keep waiting */ }
             }
@@ -527,7 +679,6 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             log("Sonos SSDP error: " + e);
         }
-        log("Sonos scan done. TAP the speaker that's playing. (BluOS still listening a few more seconds.)");
     }
 
     // ---------------------------------------------------- BluOS mDNS discovery
@@ -536,7 +687,7 @@ public class MainActivity extends Activity {
             if (nsd == null) nsd = (NsdManager) getSystemService(NSD_SERVICE);
             stopBluosDiscovery();
             bluosListener = new NsdManager.DiscoveryListener() {
-                public void onDiscoveryStarted(String t) { log("BluOS: mDNS scan (_musc._tcp) ..."); }
+                public void onDiscoveryStarted(String t) {  }
                 public void onServiceFound(NsdServiceInfo info) { queueResolve(info); }
                 public void onServiceLost(NsdServiceInfo info) {}
                 public void onDiscoveryStopped(String t) {}
@@ -585,58 +736,19 @@ public class MainActivity extends Activity {
         bluosListener = null;
     }
 
-    private void addSpeakerButton(final String ip, final String room) {
-        ui.post(() -> {
-            Button b = new Button(this);
-            b.setText("\u25B6  " + room + "   (" + ip + ")");
-            b.setAllCaps(false);
-            b.setOnClickListener(v -> readSpeaker(ip, room));
-            speakerList.addView(b, new ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        });
-    }
-
     private String sonosRoomName(String ip) {
         try {
             String xml = httpGet("http://" + ip + ":1400/xml/device_description.xml", 3000);
             String name = between(xml, "<roomName>", "</roomName>");
-            return name != null ? name : "(unknown)";
+            return name != null ? unescapeXml(name) : ip;
         } catch (Exception e) {
-            return "(unknown)";
+            return null;   // did not answer: the next search tries again
         }
     }
 
     // --------------------------------------------------------------- polling
-    private void readSpeaker(String ip, String room) {
-        autoMode = false;   // manual pick LOCKS to this one zone (overrides auto-follow)
-        currentIp = ip;
-        proto = null;
-        consecFail = 0;
-        lastTrackKey = "";
-        lastPushedKey = "";
-        if (server != null) server.update("", "", "", "");   // clear to the logo until the new speaker's song loads
-        log("Reading " + room + " (" + ip + ") every 4s ...");
-        startPolling();
-        showDisplay();   // layer the full-screen jacket over the picker; the read loop feeds it
-    }
-
-    /** Begin auto-follow: show the display and let the poller track whichever zone is playing. */
-    private void startAuto() {
-        autoMode = true;
-        autoActiveIp = null;
-        currentIp = null;
-        lastTrackKey = "";
-        lastPushedKey = "";
-        if (server != null) server.update("", "", "", "");
-        log("Auto mode: following whichever Sonos/BluOS zone is playing. Tap a speaker to lock to one.");
-        startPolling();
-        showDisplay();
-    }
-
-    /** One poll tick: auto-follow the active zone, or (after a manual pick) read the locked one. */
     private void tick() {
-        if (autoMode) autoTick();
-        else readNowPlaying();
+        try { autoTick(); } catch (Throwable t) { log("tick error: " + t); }   // a thrown error would silently end the schedule
     }
 
     /** AUTO: keep following the committed zone while it plays; when it idles, re-scan all
@@ -671,27 +783,41 @@ public class MainActivity extends Activity {
         // list every speaker (PC sonos_scan_zones parity), while `playing` drives the auto-follow.
         java.util.List<String[]> allZones = new java.util.ArrayList<>();
         for (String ip : ips) {
-            String[] p = probe(ip);
+            Long again = retryAt.get(ip);
+            String[] p = (again != null && System.currentTimeMillis() < again) ? null : probe(ip);
+            if (p == null) noteFail(ip); else noteOk(ip);
             if (p == null) { String pr0 = protoByIp.get(ip); allZones.add(new String[]{ip, "0", "", "", pr0 == null ? "" : pr0}); continue; }
             zonePos.put(ip, new long[]{lastPosMs, lastDurMs, lastPosWall});   // probe() just set these for THIS ip
             boolean isPl = isPlaying(p[0], p[1]) && !(p[2].isEmpty() && p[3].isEmpty());
             allZones.add(new String[]{ip, isPl ? "1" : "0", p[2], p[3], p[0]});   // p[0] = proto ("sonos"/"bluos")
             if (locked && !nps.equals(p[0])) continue;   // source locked to a specific type (PC parity)
             if (isPl) {
-                playing.add(new String[]{ip, p[2], p[3], p[4], p[0]});
+                playing.add(new String[]{ip, p[2], p[3], p[4], p[0], p.length > 5 ? p[5] : ""});
                 if (ip.equals(autoActiveIp)) curP = p;
             }
         }
         lastAllZones = allZones;
 
-        // 2. Nothing playing anywhere -> idle.
+        // 2. Nothing playing anywhere. Between two songs a speaker reports "stopped" or "transitioning" for a moment, so
+        //    keep the cover for the PC's idle time before the slideshow takes over. A pause ends up here too.
         if (playing.isEmpty()) {
-            if (autoActiveIp != null) { autoActiveIp = null; autoIdleSince = 0; log("Auto: nothing playing; waiting..."); }
-            zonePrompt = false; zonePromptSig = "";
+            if (autoActiveIp != null) {
+                long nowI = System.currentTimeMillis();
+                if (autoIdleSince == 0) autoIdleSince = nowI;
+                Integer miss = fails.get(autoActiveIp);
+                if (nowI - autoIdleSince < ((miss != null && miss > 0) ? LOST_MS : HOLD_MS)) { publishZones(playing); return; }
+                autoActiveIp = null; log("Nothing playing.");
+            }
+            autoIdleSince = 0; zonePrompt = false; zonePromptSig = "";
             publishZones(playing);
-            if (server != null) server.update("", "", "", "");
+            if (!lastPushedKey.isEmpty() || !lastTrackKey.isEmpty()) {
+                // Forget the song: a cover still being looked up must not come back over the slideshow.
+                lastTrackKey = ""; lastPushedKey = ""; lastTitle = ""; lastArtist = ""; lastAlbum = ""; lastCover = ""; lastDominant = "";
+                if (server != null) server.update("", "", "", "");
+            }
             return;
         }
+        ui.post(this::hideStatus);
 
         // 2b. Explicit user choice (prompt answer): follow that zone regardless of priority, so a
         //     higher-priority room can't override what the owner picked. Released only when the chosen
@@ -702,7 +828,7 @@ public class MainActivity extends Activity {
             if (ucp != null) {
                 if (!userChosenIp.equals(autoActiveIp)) { autoActiveIp = userChosenIp; lastTrackKey = ""; lastPushedKey = ""; }
                 autoIdleSince = 0;
-                feed(userChosenIp, new String[]{ucp[4], "PLAYING", ucp[1], ucp[2], ucp[3]});
+                feed(userChosenIp, new String[]{ucp[4], "PLAYING", ucp[1], ucp[2], ucp[3], ucp[5]});
                 maybePrompt(playing);
                 return;
             }
@@ -762,7 +888,7 @@ public class MainActivity extends Activity {
         }
         autoIdleSince = 0;
         for (String[] e : playing) {
-            if (e[0].equals(ip)) { feed(ip, new String[]{e[4], "PLAYING", e[1], e[2], e[3]}); break; }
+            if (e[0].equals(ip)) { feed(ip, new String[]{e[4], "PLAYING", e[1], e[2], e[3], e[5]}); break; }
         }
     }
 
@@ -823,7 +949,7 @@ public class MainActivity extends Activity {
             } catch (Exception se) { if (!tryB) return null; }
         }
         try {
-            String xml = httpGet("http://" + ip + ":11000/Status", 3500);
+            String xml = httpGet("http://" + ip + ":11000/Status", 2500);
             String state = orEmpty(between(xml, "<state>", "</state>")).trim();
             String title = orEmpty(between(xml, "<name>", "</name>"));
             if (title.isEmpty()) title = orEmpty(between(xml, "<title1>", "</title1>"));
@@ -864,7 +990,7 @@ public class MainActivity extends Activity {
         onTrack(title, artist, album, key, speakerArt);
     }
 
-    private void startPolling() {
+    private synchronized void startPolling() {
         stopPolling();
         poller = Executors.newSingleThreadScheduledExecutor();
         pollTask = poller.scheduleWithFixedDelay(this::tick, 0, 4, TimeUnit.SECONDS);
@@ -877,12 +1003,17 @@ public class MainActivity extends Activity {
     /** Re-pull the broker-composed look so settings changes apply live (no song change
      *  needed). Runs off the poller thread so a slow POST never stalls the reader. */
     private void lookTick() {
-        if (token.isEmpty() || server == null) return;
+        if ((token.isEmpty() && !free) || server == null) return;
+        // Free has no settings to follow, so it only asks until it has a look, then now and then.
+        if (token.isEmpty()) { long n = System.currentTimeMillis(); if (server.hasLook() && n - freeLookAt < 600000L) return; freeLookAt = n; }
+        if (!lookBusy.compareAndSet(false, true)) return;   // one at a time: a slow answer must not build a queue in front of the next cover
         final String t = lastTitle, a = lastArtist, al = lastAlbum, cv = lastCover;
-        resolveExec.execute(() -> refreshLook(t, a, al, cv));
+        try { resolveExec.execute(() -> { try { refreshLook(t, a, al, cv); } finally { lookBusy.set(false); } }); } catch (RuntimeException closed) { lookBusy.set(false); }
     }
+    private volatile long freeLookAt = 0;
+    private final java.util.concurrent.atomic.AtomicBoolean lookBusy = new java.util.concurrent.atomic.AtomicBoolean(false);
 
-    private void stopPolling() {
+    private synchronized void stopPolling() {
         if (pollTask != null) { pollTask.cancel(true); pollTask = null; }
         if (poller != null) { poller.shutdownNow(); poller = null; }
     }
@@ -890,60 +1021,6 @@ public class MainActivity extends Activity {
     private String roomFor(String ip) {
         String r = roomNames.get(ip);
         return r != null ? r : ip;
-    }
-
-    private void readNowPlaying() {
-        String ip = currentIp;
-        if (ip == null) return;
-
-        String[] np = null;
-        String state = "?";
-
-        // Sonos path (either unknown-and-trying, or already confirmed Sonos).
-        if (proto == null || proto.equals("sonos")) {
-            try {
-                state = sonosTransportState(ip);
-                np = sonosNowPlaying(ip);
-                proto = "sonos";
-            } catch (Exception se) {
-                if ("sonos".equals(proto)) { transientFail(ip, se); return; }
-                // else: unknown -> fall through and try BluOS
-            }
-        }
-
-        // BluOS path (either unknown-and-trying, or already confirmed BluOS).
-        if (np == null && (proto == null || proto.equals("bluos"))) {
-            try {
-                String[] b = bluosNowPlaying(ip);
-                np = new String[]{b[0], b[1], b[2], "(bluos)", (b.length > 3) ? b[3] : ""};
-                state = "(bluos)";
-                proto = "bluos";
-            } catch (Exception be) {
-                if ("bluos".equals(proto)) { transientFail(ip, be); return; }
-                log("Could not reach " + roomFor(ip) + " on :1400 (Sonos) or :11000 (BluOS). Retrying...");
-                return;
-            }
-        }
-
-        if (np == null) return;
-        consecFail = 0;
-
-        String title = np[0], artist = np[1], album = np[2], diag = np[3]; String speakerArt = (np.length > 4) ? np[4] : "";
-        if (title.isEmpty() && artist.isEmpty()) {
-            log("[" + roomFor(ip) + "] state=" + state + " -> nothing parsed. " + diag);
-            return;
-        }
-        String key = title + "\u0001" + artist;
-        if (!key.equals(lastTrackKey)) {
-            lastTrackKey = key;
-            log("[" + roomFor(ip) + "] NOW PLAYING: " + title + "  -  " + artist
-                    + (album.isEmpty() ? "" : "  [" + album + "]") + "   (state=" + state + ")");
-        }
-        // ALWAYS make sure the display has the current track. onTrack self-heals: if an
-        // earlier push was lost (the display server wasn't ready yet), it re-pushes on the
-        // next read until it lands, so the screen can't stay stuck on the fallback logo
-        // while a song is playing.
-        onTrack(title, artist, album, key, speakerArt);
     }
 
     /** "H:MM:SS" / "MM:SS" / "SS" -> milliseconds (Sonos RelTime/TrackDuration). 0 on failure. */
@@ -1028,19 +1105,23 @@ public class MainActivity extends Activity {
             }
             // PC parity: when the CDN/broker lookup finds nothing (e.g. SiriusXM's blob title),
             // use the Sonos speaker's own art, like the PC's resolve_source_art fallback.
-            if (cover == null && speakerArt != null && !speakerArt.isEmpty()) cover = speakerArt;
+            final boolean hide = HIDDEN.equals(cover);   // the jacket filter: no cover of any kind, the slideshow plays for this song
+            if (hide) cover = null;
+            if (!hide && cover == null && speakerArt != null && !speakerArt.isEmpty()) cover = speakerArt;
             if (server != null && key.equals(lastPushedKey)) {   // ignore a stale resolve if the track moved on
                 server.update(title, artist, album, cover == null ? "" : cover);
+                server.setHidden(hide);
                 lastTitle = title; lastArtist = artist; lastAlbum = album; lastCover = (cover == null ? "" : cover);
                 lastDominant = extractDominantHex(cover == null ? "" : cover);   // 2b: album dominant for the broker gradient
                 // Pull the owner's composed look from the broker (tier-gated + assets) and
                 // merge it over the live now-playing. Only when bound to an account.
-                if (!token.isEmpty()) refreshLook(title, artist, album, cover == null ? "" : cover);
+                if (!token.isEmpty() || free) refreshLook(title, artist, album, cover == null ? "" : cover);
             }
-            log(cover != null ? "  cover resolved via broker." : "  (broker returned no cover, after retry)");
+            log(hide ? "  cover hidden by the jacket filter." : cover != null ? "  cover found." : "  no cover found.");
         });
     }
 
+    private static final String HIDDEN = "(hidden)";
     /** POST title/artist/album to the broker /resolve endpoint; return the cover URL or null. */
     private String resolveCover(String title, String artist, String album) {
         try {
@@ -1052,13 +1133,14 @@ public class MainActivity extends Activity {
             String body;
             if (apple != null) {
                 body = "{\"title\":\"" + jsonEsc(title) + "\",\"artist\":\"" + jsonEsc(artist)
-                        + "\",\"album\":\"" + jsonEsc(album) + "\",\"appleResults\":" + apple + "}";
+                        + "\",\"album\":\"" + jsonEsc(album) + "\",\"filter\":true,\"appleResults\":" + apple + "}";
             } else {
                 // iTunes unreachable/empty: let the broker fall back to its own chain.
                 body = "{\"title\":\"" + jsonEsc(title) + "\",\"artist\":\"" + jsonEsc(artist)
-                        + "\",\"album\":\"" + jsonEsc(album) + "\"}";
+                        + "\",\"album\":\"" + jsonEsc(album) + "\",\"filter\":true}";
             }
             String json = httpPostJson(BROKER + "/resolve", body, 25000);
+            if (json.contains("\"hidden\":true")) return HIDDEN;
             String cover = between(json, "\"cover\":\"", "\"");
             if (cover == null) return null;              // {"cover":null} or absent
             return cover.replace("\\/", "/");
@@ -1086,17 +1168,6 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             return null;
         }
-    }
-
-    /** A confirmed speaker that failed THIS poll - a hiccup, not a lost speaker. */
-    private void transientFail(String ip, Exception e) {
-        consecFail++;
-        if (consecFail <= 3) {
-            log("[" + roomFor(ip) + "] read hiccup, retrying (" + consecFail + ")");
-        } else if (consecFail == 4) {
-            log("[" + roomFor(ip) + "] still retrying; keeping the last track on screen.");
-        }
-        // Beyond that, stay quiet so a long outage does not spam the log.
     }
 
     // ----------------------------------------------------------- Sonos read
@@ -1172,32 +1243,7 @@ public class MainActivity extends Activity {
                 "<s:Body><u:" + action + " xmlns:u=\"" + AVT + "\">" + innerArgs +
                 "</u:" + action + "></s:Body></s:Envelope>";
         return httpPost("http://" + ip + ":1400/MediaRenderer/AVTransport/Control",
-                body, AVT + "#" + action, 4000);
-    }
-
-    // ----------------------------------------------------------- BluOS read
-    /** Throws if :11000/Status is unreachable (i.e. not a BluOS). */
-    private String[] bluosNowPlaying(String ip) throws Exception {
-        String xml = httpGet("http://" + ip + ":11000/Status", 4000);
-        String title = orEmpty(between(xml, "<name>", "</name>"));
-        if (title.isEmpty()) title = orEmpty(between(xml, "<title1>", "</title1>"));
-        String artist = orEmpty(between(xml, "<artist>", "</artist>"));
-        if (artist.isEmpty()) artist = orEmpty(between(xml, "<title2>", "</title2>"));
-        String album = orEmpty(between(xml, "<album>", "</album>"));
-        if (album.isEmpty()) album = orEmpty(between(xml, "<title3>", "</title3>"));
-        // 2c: BluOS reports position <secs> and duration <totlen> in seconds.
-        long bp = 0, bd = 0;
-        try { bp = (long) (Double.parseDouble(orEmpty(between(xml, "<secs>", "</secs>")).trim()) * 1000.0); } catch (Exception e) {}
-        try { bd = (long) (Double.parseDouble(orEmpty(between(xml, "<totlen>", "</totlen>")).trim()) * 1000.0); } catch (Exception e) {}
-        lastPosMs = bp; lastDurMs = bd; lastPosWall = System.currentTimeMillis();
-        // PC parity: BluOS serves its own cover via <image>; absolutize it exactly like the PC's
-        // bluos_get_now_playing so onTrack can fall back to it when the broker lookup misses.
-        String art = unescapeXml(orEmpty(between(xml, "<image>", "</image>")).trim());
-        if (!art.isEmpty() && art.startsWith("/")) art = "http://" + ip + ":11000" + art + (art.contains("?") ? "&" : "?") + "followRedirects=1";
-        String _bt = unescapeXml(title).trim(), _ba = unescapeXml(artist).trim(), _bal = unescapeXml(album).trim();
-        String[] _sx = parseSiriusXm(_bt);   // SiriusXM blob at the source (GDe 2027-01-01)
-        if (_sx != null) { _bt = _sx[0]; if (!_sx[1].isEmpty()) _ba = _sx[1]; if (!_sx[2].isEmpty()) _bal = _sx[2]; }
-        return new String[]{_bt, _ba, _bal, art};
+                body, AVT + "#" + action, 2500);
     }
 
     // ------------------------------------------------------------- HTTP util
@@ -1206,8 +1252,8 @@ public class MainActivity extends Activity {
      *  resolveExec after the display server + token exist; refreshLook("" ,...) carries empty
      *  now-playing, and the broker fills slideshow/branding from the owner's tier + defaults. */
     private void primeLook() {
-        if (token.isEmpty() || server == null) return;
-        resolveExec.execute(() -> refreshLook("", "", "", ""));
+        if ((token.isEmpty() && !free) || server == null) return;
+        try { resolveExec.execute(() -> refreshLook("", "", "", "")); } catch (RuntimeException closed) { }
     }
 
     /** Ask the broker to COMPOSE the full render look for this now-playing (tier-gated,
@@ -1232,6 +1278,7 @@ public class MainActivity extends Activity {
                 if (server != null) server.setComposed(payload, artist);
                 if (server != null) { String c = lastSettingsCode; server.setSettingsQr(c.isEmpty() ? "" : (BROKER + "/qr?s=" + c), c.isEmpty() ? "" : (BROKER + "/standalone/settings?s=" + c)); }
                 updateAutoOrder(payload);
+                keepLook(payload);
                 // Artist-image cold miss: an artist mode is selected but Fanart/MusicBrainz was
                 // still warming server-side, so no images came back this pass. Re-check shortly
                 // (bounded) so the image lands in ~a second once the broker cache warms, instead
@@ -1256,6 +1303,7 @@ public class MainActivity extends Activity {
                 } catch (Exception _are) {}
             }
         } catch (Exception e) {
+            if (e instanceof HttpErr && ((HttpErr) e).code == 401 && e.getMessage().contains("unpaired")) { wasUnlinked(); return; }
             log("  look compose error: " + e);
         }
     }
@@ -1292,7 +1340,8 @@ public class MainActivity extends Activity {
     /** POST now-playing to the broker /display/local-state; return the composed payload
      *  object (JSON) or null. */
     private String postLocalState(String title, String artist, String album, String cover) throws Exception {
-        String body = "{\"token\":\"" + jsonEsc(token) + "\",\"now_playing\":{"
+        String who = token.isEmpty() ? "\"free\":true" : "\"token\":\"" + jsonEsc(token) + "\"";
+        String body = "{" + who + ",\"screen\":{\"w\":" + screenW + ",\"h\":" + screenH + "},\"now_playing\":{"
                 + "\"title\":\"" + jsonEsc(title) + "\","
                 + "\"artist\":\"" + jsonEsc(artist) + "\","
                 + "\"album\":\"" + jsonEsc(album) + "\","
@@ -1307,7 +1356,9 @@ public class MainActivity extends Activity {
         // A control surface (phone remote / portal) may have answered the zone prompt; the broker
         // returns the choice here. autoTick applies it on its next pass.
         String cmd = between(res, "\"zone_cmd\":\"", "\"");
-        if (cmd != null && !cmd.isEmpty()) pendingZoneTarget = cmd;
+        if ("__rescan__".equals(cmd)) searchNow();
+        else if (cmd != null && !cmd.isEmpty()) pendingZoneTarget = cmd;
+        unlinked = 0;
         String scode = between(res, "\"settings_code\":\"", "\"");
         lastSettingsCode = (scode == null ? "" : scode);   // empty for non-Pro -> no QR shown
         return extractJsonObject(res, "\"payload\":");
@@ -1339,6 +1390,8 @@ public class MainActivity extends Activity {
 
     private static String nz(String s) { return s == null ? "" : s; }
 
+    private static class HttpErr extends java.io.IOException { final int code; HttpErr(int c, String why) { super(c + " " + why); code = c; } }
+
     private String httpPostJson(String url, String jsonBody, int timeout) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setConnectTimeout(timeout);
@@ -1348,6 +1401,13 @@ public class MainActivity extends Activity {
         c.setRequestProperty("Content-Type", "application/json");
         try (OutputStream os = c.getOutputStream()) {
             os.write(jsonBody.getBytes("UTF-8"));
+        }
+        int code = c.getResponseCode();
+        if (code >= 400) {
+            String why = "";
+            try (InputStream er = c.getErrorStream()) { if (er != null) why = clip(new String(readAll(er), "UTF-8"), 200); } catch (Exception ignored) { }
+            c.disconnect();
+            throw new HttpErr(code, why);
         }
         try (InputStream in = c.getInputStream()) {
             return new String(readAll(in), "UTF-8");
@@ -1381,7 +1441,7 @@ public class MainActivity extends Activity {
 
     private byte[] httpGetBytes(String url, int timeout) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(timeout);
+        c.setConnectTimeout(Math.min(timeout, 5000));
         c.setReadTimeout(timeout);
         c.setRequestMethod("GET");
         try (InputStream in = c.getInputStream()) {
@@ -1465,11 +1525,11 @@ public class MainActivity extends Activity {
     private void acquireMulticast() {
         try {
             WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
-            if (wifi != null) {
+            if (wifi != null && multicastLock == null) {
                 multicastLock = wifi.createMulticastLock("sj-ssdp");
-                multicastLock.setReferenceCounted(true);
-                multicastLock.acquire();
+                multicastLock.setReferenceCounted(false);
             }
+            if (multicastLock != null) multicastLock.acquire();
         } catch (Exception e) {
             log("Multicast lock failed: " + e);
         }

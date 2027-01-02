@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The launch picture is the window background, so the logo is up the instant the app opens. -->
+    <style name="Spinjacket" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@drawable/launch</item>
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:colorAccent">#2BB6E6</item>
+    </style>
+</resources>
