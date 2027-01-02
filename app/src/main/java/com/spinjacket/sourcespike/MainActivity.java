@@ -19,9 +19,7 @@ import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
-import android.widget.Button;
 import android.widget.FrameLayout;
-import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.io.ByteArrayOutputStream;
@@ -53,7 +51,9 @@ import java.util.concurrent.TimeUnit;
  * picks the covers; this class reads the speakers, decides which room to follow, and owns the app shell:
  *   launch   -> link screen (/link) until the TV is linked or the owner picks the Free version -> display
  *   speakers -> remembered between launches, searched for at start and quietly again from time to time
- *   Back     -> small menu. Menu button -> room picker (engine). Play/Pause five times -> diagnostics.
+ *   Back     -> closes the picker if it is open, otherwise exits. Menu button -> room picker (engine).
+ *   RULE     -> this class reads, resolves and feeds. What the viewer sees belongs to the shared display engine.
+ *   Play/Pause five times -> diagnostics.
  * Design notes: docs/DEV_NOTES.md in the spinjacket repo.
  */
 public class MainActivity extends Activity {
@@ -61,7 +61,6 @@ public class MainActivity extends Activity {
     private FrameLayout root;          // the physical screen
     private FrameLayout stage;         // everything we draw; turned 90 degrees for a sideways-mounted TV
     private TextView statusView;       // one quiet line at the bottom ("Looking for your speakers...")
-    private View menuView;             // the Back menu
     private TextView diagView;         // hidden diagnostics
     private final java.util.ArrayDeque<String> logLines = new java.util.ArrayDeque<>();
 
@@ -306,6 +305,39 @@ public class MainActivity extends Activity {
         ui.post(this::showPage);
     }
 
+    /** Free version, Menu button: the shared picker already has a "scan with your phone" spot, so hand it a link code. Once the
+     *  owner has scanned it and signed in, this TV becomes theirs. Only watched for five minutes after the button. */
+    private volatile long offerUntil = 0;
+    private void offerLink() {
+        if (menuOpen) { pageKey(KeyEvent.KEYCODE_MENU); return; }
+        final boolean watching = System.currentTimeMillis() < offerUntil;
+        offerUntil = System.currentTimeMillis() + 5 * 60 * 1000L;
+        if (watching) { pageKey(KeyEvent.KEYCODE_MENU); return; }     // the code on offer is still good
+        Thread th = new Thread(() -> {
+            String did = null;
+            try {
+                String res = httpPostJson(BROKER + "/display/pair", "{}", 4000);
+                did = between(res, "\"device_id\":\"", "\"");
+                final String code = between(res, "\"code\":\"", "\"");
+                if (did != null && code != null) server.setSettingsQr(BROKER + "/qr?pair=" + code, "connect.spinjacket.com/standalone   code " + code);
+            } catch (Exception e) { log("Link code: " + e); }
+            final String d = did;
+            ui.post(() -> { if (web != null) web.evaluateJavascript("fetch('/localtv/state?since=x').then(function(r){return r.json();}).then(function(s){window.__sjQrUrl=s.settings_qr||'';window.__sjSetupUrl=s.settings_url||'';}).catch(function(){}).then(function(){window.__sjKey&&window.__sjKey(82);})", null); });
+            while (d != null && free && started && System.currentTimeMillis() < offerUntil) {
+                nap(3000);
+                try {
+                    String st = httpGet(BROKER + "/display/pair-status?device_id=" + URLEncoder.encode(d, "UTF-8"), 10000);
+                    String tok = st.contains("\"paired\":true") ? between(st, "\"token\":\"", "\"") : null;
+                    if (tok != null && !tok.isEmpty() && free) { linked(tok); return; }
+                } catch (Exception e) { /* a missed check: ask again */ }
+            }
+            offerUntil = 0;
+            if (free && server != null) server.setSettingsQr("", "");
+        }, "sj-offer");
+        th.setDaemon(true);
+        th.start();
+    }
+
     /** The owner picked the Free version: no account, Free features, Powered by Spinjacket. */
     private void useFree() {
         pairing = false; free = true;
@@ -326,7 +358,7 @@ public class MainActivity extends Activity {
         token = ""; free = false; unlinked = 0; lastSettingsCode = ""; keptLook = "";
         prefs.edit().remove("sj_token").remove("sj_free").remove("sj_look").apply();
         server.setBrokerAuth(BROKER, ""); server.setFree(false); server.clearLook();
-        sideways = false; shapeStage(); hideMenu(); hideStatus();
+        sideways = false; shapeStage(); hideStatus();
         showPage();
         startPairing();
     }
@@ -382,57 +414,6 @@ public class MainActivity extends Activity {
         g.setColor(fill); g.setStroke(Math.max(1, dp(1)), line); g.setCornerRadius(dp(radius));
         return g;
     }
-    private Button menuButton(String text, Runnable go) {
-        Button b = new Button(this);
-        b.setText(text); b.setAllCaps(false); b.setTextSize(17); b.setGravity(Gravity.CENTER_VERTICAL | Gravity.START); b.setPadding(dp(18), 0, dp(18), 0);
-        b.setStateListAnimator(null);
-        android.graphics.drawable.StateListDrawable d = new android.graphics.drawable.StateListDrawable();
-        d.addState(new int[]{android.R.attr.state_focused}, box(0xFF2BB6E6, 0xFF2BB6E6, 10));
-        d.addState(new int[]{android.R.attr.state_pressed}, box(0xFF2BB6E6, 0xFF2BB6E6, 10));
-        d.addState(new int[]{}, box(0xFF0C1522, 0xFF22304A, 10));
-        b.setBackground(d);
-        b.setTextColor(new android.content.res.ColorStateList(new int[][]{{android.R.attr.state_focused}, {}}, new int[]{0xFF04121A, 0xFFEAF2FB}));
-        b.setOnClickListener(v -> go.run());
-        return b;
-    }
-
-    private void showMenu() {
-        hideMenu();
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(box(0xFF111A2B, 0xFF22304A, 16));
-        card.setPadding(dp(24), dp(20), dp(24), dp(16));
-        TextView t = new TextView(this);
-        t.setText("Spinjacket"); t.setTextColor(0xFF2BB6E6); t.setTextSize(21); t.setPadding(dp(2), 0, 0, dp(12));
-        card.addView(t);
-        java.util.List<Button> bs = new java.util.ArrayList<>();
-        bs.add(menuButton("Back to the music", this::hideMenu));
-        bs.add(menuButton("Choose a room", () -> { hideMenu(); pageKey(KeyEvent.KEYCODE_MENU); }));
-        if (free) bs.add(menuButton("Link this TV to my account", this::toLinkScreen));
-        if (sideways && screenW > screenH) bs.add(menuButton("Turn the picture the other way", () -> { prefs.edit().putBoolean("sj_flip", !prefs.getBoolean("sj_flip", false)).apply(); shapeStage(); }));
-        bs.add(menuButton(autostartText(), () -> { }));
-        final Button auto = bs.get(bs.size() - 1);
-        auto.setOnClickListener(v -> { prefs.edit().putBoolean("sj_autostart", !prefs.getBoolean("sj_autostart", true)).apply(); auto.setText(autostartText()); });
-        bs.add(menuButton("Close Spinjacket", this::finish));
-        for (Button b : bs) { LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(340), dp(48)); lp.setMargins(0, dp(4), 0, dp(4)); card.addView(b, lp); }
-        TextView v = new TextView(this);
-        v.setText((free ? "Free version" : "Linked to your account") + "  \u00b7  " + BuildConfig.VERSION_NAME); v.setTextColor(0xFF8FB0CC); v.setTextSize(13); v.setPadding(dp(2), dp(8), 0, 0);
-        card.addView(v);
-        FrameLayout shade = new FrameLayout(this);
-        shade.setBackgroundColor(0xB3000000);
-        shade.addView(card, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
-        stage.addView(shade, fill());
-        menuView = shade;
-        web.setFocusable(false);          // or the page underneath keeps the remote
-        bs.get(0).setFocusableInTouchMode(true); bs.get(0).requestFocus();
-    }
-    private String autostartText() { return "Start when the TV turns on: " + (prefs.getBoolean("sj_autostart", true) ? "On" : "Off"); }
-    private void hideMenu() {
-        if (menuView == null) return;
-        stage.removeView(menuView); menuView = null;
-        web.setFocusable(true); web.setFocusableInTouchMode(true); web.requestFocus();
-    }
-
     /** JS bridge: the engine calls SJHost.onMenuState(open) when its speaker picker/prompt shows or hides. */
     private class SJHost {
         @JavascriptInterface
@@ -444,7 +425,7 @@ public class MainActivity extends Activity {
      * keydown listener often never fires. We intercept the remote here and forward the raw Android
      * keycode into the engine (window.__sjKey), which opens / navigates / selects the speaker picker.
      * While the picker is open we consume nav keys so the remote drives the list; BACK closes it.
-     * With nothing open BACK shows the small menu. On the link screen OK chooses the Free version.
+     * With nothing open BACK exits to the Fire TV home, no question asked. On the link screen OK chooses the Free version.
      */
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
@@ -458,13 +439,10 @@ public class MainActivity extends Activity {
         if (kc == KeyEvent.KEYCODE_BACK) {
             if (event.getRepeatCount() > 0) return true;
             if (diagView != null) showDiag(false);
-            else if (menuView != null) hideMenu();
-            else if (menuOpen) pageKey(kc);        // close the picker; don't leave the display
-            else if (displaying) showMenu();
-            else finish();                         // link screen
+            else if (menuOpen) pageKey(kc);        // close the picker first
+            else finish();                         // nothing open: Back leaves the app at once (GDe 2026-11-29 and 2027-01-02; Amazon requires it on Vega)
             return true;
         }
-        if (menuView != null) return super.dispatchKeyEvent(event);   // its buttons handle the remote
         boolean ok = kc == KeyEvent.KEYCODE_DPAD_CENTER || kc == KeyEvent.KEYCODE_ENTER || kc == KeyEvent.KEYCODE_BUTTON_A;
         if (!displaying) { if (ok && ready && event.getRepeatCount() == 0) { useFree(); return true; } return super.dispatchKeyEvent(event); }
         switch (kc) {
@@ -481,7 +459,7 @@ public class MainActivity extends Activity {
             }
             case KeyEvent.KEYCODE_MENU:
                 // MENU opens the on-demand speaker picker (pick any speaker, even idle ones).
-                pageKey(kc);
+                if (free) offerLink(); else pageKey(kc);
                 return true;
             default:
                 return super.dispatchKeyEvent(event);
@@ -1314,7 +1292,7 @@ public class MainActivity extends Activity {
             if (isStaleTrack(title, artist)) return;   // the song changed while the broker was answering
             if (payload != null) {
                 if (server != null) server.setComposed(payload, artist);
-                if (server != null) { String c = lastSettingsCode; server.setSettingsQr(c.isEmpty() ? "" : (BROKER + "/qr?s=" + c), c.isEmpty() ? "" : (BROKER + "/standalone/settings?s=" + c)); }
+                if (server != null && !free) { String c = lastSettingsCode; server.setSettingsQr(c.isEmpty() ? "" : (BROKER + "/qr?s=" + c), c.isEmpty() ? "" : (BROKER + "/standalone/settings?s=" + c)); }
                 updateAutoOrder(payload);
                 keepLook(payload);
                 // Artist-image cold miss: an artist mode is selected but Fanart/MusicBrainz was

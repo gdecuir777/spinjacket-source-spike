@@ -65,7 +65,9 @@ def go():
     before = sum(x[0] == 'search' for x in st()['log']); ctl(cmd='__rescan__'); T('Find again searches again', until(lambda: sum(x[0] == 'search' for x in st()['log']) > before, 12))
     T('a search does not disturb the music', scr()[0] is False and scr()[1] == 'Song One', scr()[:3])
     # remote
-    key('KEYCODE_BACK'); time.sleep(1.5); shot('back_menu'); key('KEYCODE_DPAD_DOWN'); key('KEYCODE_DPAD_CENTER'); time.sleep(2); shot('room_picker'); key('KEYCODE_BACK'); time.sleep(1); T('Back closes the picker, app stays', front())
+    key('KEYCODE_MENU'); time.sleep(2); shot('room_picker'); key('KEYCODE_BACK'); time.sleep(1.5); T('Back closes the picker, app stays', front())
+    key('KEYCODE_BACK'); T('Back exits the app', until(lambda: not front(), 5)); time.sleep(2); a = st()['states']; time.sleep(6); T('exited really means stopped', st()['states'] - a <= 1, (a, st()['states'])); shot('after_back')
+    adb('shell', 'am', 'start', '-n', PK + '/.MainActivity'); T('opens again with the music', until(lambda: scr()[0] is False and 'pic/a' in scr()[2], 25), scr()[:3]); time.sleep(3)
     for _ in range(5): key('KEYCODE_MEDIA_PLAY_PAUSE')
     time.sleep(1); shot('diagnostics'); key('KEYCODE_BACK')
     ctl(look='medium'); time.sleep(8); shot('medium_with_bars'); ctl(look='portrait'); time.sleep(9); shot('portrait'); ctl(look='pro'); time.sleep(8)
@@ -86,7 +88,9 @@ def go():
     # removed from the account, then Free
     p0 = st()['pairs']; ctl(unpaired=True, paired=False); T('removed by the owner: back to the link screen', until(lambda: st()['pairs'] > p0, 30)); time.sleep(3); shot('unlinked')
     key('KEYCODE_DPAD_CENTER'); T('OK starts the Free version', until(lambda: st()['frees'] > 0, 15)); until(lambda: 'pic/a' in scr()[2], 20); time.sleep(5); shot('free_version'); drawn('Free version'); T('Free carries Powered by', scr()[3]['branding'].get('show_powered_by') is True, scr()[3].get('branding'))
-    key('KEYCODE_BACK'); time.sleep(1.2); shot('free_menu'); key('KEYCODE_BACK')
+    ctl(unpaired=False, paired=False); key('KEYCODE_MENU'); time.sleep(5); shot('free_link_offer'); T('Free: the picker offers a link code', 'pair=KUR3' in json.load(urllib.request.urlopen('http://127.0.0.1:47811/localtv/state?since=x', timeout=5)).get('settings_qr', ''))
+    ctl(paired=True); T('Free TV becomes linked after the scan', until(lambda: st()['last'].get('token') == 'tok1', 15), st()['last']); time.sleep(6); shot('linked_from_free')
+    ctl(unpaired=True, paired=False); time.sleep(12); key('KEYCODE_BACK'); T('Back exits from the link screen too', until(lambda: not front(), 5))
     log = adb('logcat', '-d'); open(OUT + '/app.log', 'w').write('\n'.join(l for l in log.splitlines() if 'Spinjacket' in l or PK in l or 'AndroidRuntime' in l or 'chromium' in l)); T('no crash', 'FATAL EXCEPTION' not in log or PK not in log.split('FATAL EXCEPTION')[1][:400], log.split('FATAL EXCEPTION')[-1][:300])
 
 try: go()
