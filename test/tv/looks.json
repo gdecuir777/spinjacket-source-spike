@@ -358,5 +358,125 @@
    "spotify"
   ],
   "now_playing_source": "auto"
+ },
+ "medium": {
+  "recent_covers": [],
+  "sonos_zones": [],
+  "sonos_current": "",
+  "sonos_zone_prompt": false,
+  "now_playing": {
+   "title": "",
+   "artist": "",
+   "album": "",
+   "art_url": "",
+   "art_proxied": false,
+   "artist_image_urls": [],
+   "artist_images_pending": false,
+   "artist_images_none": false,
+   "art_mode": "album",
+   "rotate_secs": 10,
+   "artist_idx": 0,
+   "source": "",
+   "is_spotify": false,
+   "duration_ms": 0,
+   "position_ms": 1500,
+   "pos_wall_ms": 0,
+   "bpm": 0
+  },
+  "background": {
+   "bg_style": "gradient",
+   "vinyl_jacket": 50,
+   "scene_name": "",
+   "scene_rev": "",
+   "scenes_rev": "",
+   "scene_zones": [],
+   "gradient_on": true,
+   "gradient_direction": "top",
+   "gradient_intensity": 50,
+   "gradient_softness": 60,
+   "colortheme": false,
+   "custom_gradient_enabled": false,
+   "custom_gradient_color1": "#000000",
+   "custom_gradient_color2": "#333333",
+   "grad_color1": "#2a7fb8",
+   "grad_color2": "#000000",
+   "grad_dom": "#2a7fb8"
+  },
+  "layout": {
+   "is_portrait": false,
+   "art_position": "center",
+   "art_size": "medium",
+   "artist_art_size": "full",
+   "text_vposition": "bottom"
+  },
+  "text": {
+   "show_track": true,
+   "font_scale": 1,
+   "overlay_alpha": 0.75,
+   "box_color": "#000000",
+   "custom_text_enabled": false,
+   "custom_text_color": "#ffffff",
+   "title_color": "#37a5ef",
+   "artist_color": "#2a7fb8",
+   "theme_dom": "#2a7fb8"
+  },
+  "branding": {
+   "show_logo": true,
+   "custom_logo_corner": "lower_right",
+   "logo_size": "medium",
+   "has_custom_logo": false,
+   "logo_id": "",
+   "logo_rev": 0,
+   "show_powered_by": false
+  },
+  "mode": {
+   "display_mode": "standard",
+   "promo_initial_delay": 12,
+   "promo_art_duration": 10,
+   "promo_art_interval": 10,
+   "promo_slide_duration": 30,
+   "promo_slide_interval": 10,
+   "showing_fallback": true
+  },
+  "slideshow": {
+   "interval": 10,
+   "shuffle": true,
+   "image_count": 2,
+   "portrait_count": 1,
+   "rev": 1,
+   "is_default": true,
+   "bars": "gradient"
+  },
+  "overlays": {
+   "equalizer": true,
+   "show_lyrics": false,
+   "lyrics_font_scale": 1,
+   "lyrics_text": "",
+   "lyrics_color": "#a8dce8"
+  },
+  "transition": {
+   "art_transition": "",
+   "slideshow_transition": "",
+   "crossfade": true
+  },
+  "now_spinning": {
+   "enabled": false,
+   "text": "Now Spinning",
+   "color": "#00e5ff",
+   "font": "modern",
+   "size": "large"
+  },
+  "content_set": "",
+  "content_sets": [],
+  "tz_offset": 0,
+  "schedule_resolved": null,
+  "auto_source_order": [
+   "soundtrack",
+   "sonos",
+   "bluos",
+   "roon",
+   "spotify"
+  ],
+  "now_playing_source": "auto"
  }
 }

@@ -236,11 +236,17 @@ public class MainActivity extends Activity {
         web.loadUrl("http://127.0.0.1:" + server.getPort() + (displaying ? "/localtv" : "/link"));
         web.requestFocus();
         hideSystemUi();
+        if (displaying) ui.postDelayed(() -> {
+            String names; synchronized (roomNames) { names = android.text.TextUtils.join(", ", roomNames.values()); }
+            if (displaying && lastPushedKey.isEmpty() && (statusView == null || statusView.getVisibility() != View.VISIBLE))
+                status(names.isEmpty() ? "Looking for your speakers..." : "Ready. Play some music on " + clip(names, 90) + ".", names.isEmpty() ? 0 : 12000);
+        }, 3000);
     }
 
     /** Start everything that should only run while we are on screen. Safe to call twice. */
     private void wake() {
         if (!ready || !started) return;
+        watchNetwork(true);
         startPolling();
         startFinder();
         primeLook();
@@ -508,9 +514,27 @@ public class MainActivity extends Activity {
         wake();
     }
 
+    private android.net.ConnectivityManager.NetworkCallback netWatch;
+    /** After a power cut the TV is up before the Wi-Fi is. The moment the network is there, forget every "not answering". */
+    private void watchNetwork(boolean on) {
+        final android.net.ConnectivityManager cm = (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        try {
+            if (!on) { if (netWatch != null) cm.unregisterNetworkCallback(netWatch); netWatch = null; return; }
+            if (netWatch != null) return;
+            netWatch = new android.net.ConnectivityManager.NetworkCallback() {
+                @Override public void onAvailable(android.net.Network n) {
+                    fails.clear(); retryAt.clear(); coverRetryAt = 1;
+                    ui.post(() -> { if (started && ready) { log("Network is up."); startPolling(); startFinder(); } });
+                }
+            };
+            cm.registerNetworkCallback(new android.net.NetworkRequest.Builder().build(), netWatch);
+        } catch (RuntimeException e) { netWatch = null; }
+    }
+
     @Override
     protected void onStop() {
         started = false; pairing = false;
+        watchNetwork(false);
         stopPolling();
         stopFinder();
         if (web != null) web.onPause();
@@ -1092,19 +1116,31 @@ public class MainActivity extends Activity {
      *  fix for "stuck on the logo until I restart the app." */
     private void onTrack(final String title, final String artist, final String album, final String key, final String speakerArt) {
         if (server == null) return;               // not ready yet; retried next read (lastPushedKey unchanged)
-        if (key.equals(lastPushedKey)) return;    // already delivered to the display
+        if (key.equals(lastPushedKey)) {          // already delivered to the display
+            if (coverMissed && System.currentTimeMillis() >= coverRetryAt) { coverMissed = false; findCover(title, artist, album, key, speakerArt, false); }
+            return;
+        }
         lastPushedKey = key;
         artistRetries = 0;   // new track: allow artist-image re-checks again
         server.update(title, artist, album, "");  // show text immediately
         log("  -> sent to display: " + title + " - " + artist);
+        coverMissed = false;
+        findCover(title, artist, album, key, speakerArt, true);
+    }
+    private volatile boolean coverMissed = false;     // the last lookup failed because nothing answered (not because there is no cover)
+    private volatile long coverRetryAt = 0;
+
+    private void findCover(final String title, final String artist, final String album, final String key, final String speakerArt, final boolean first) {
         resolveExec.execute(() -> {
+            resolveFailed = false;
             String cover = resolveCover(title, artist, album);
-            if (cover == null) {   // cold broker / transient miss: one quick retry
+            if (cover == null && first) {   // cold broker / transient miss: one quick retry
                 try { Thread.sleep(2000); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
                 cover = resolveCover(title, artist, album);
             }
             // PC parity: when the CDN/broker lookup finds nothing (e.g. SiriusXM's blob title),
             // use the Sonos speaker's own art, like the PC's resolve_source_art fallback.
+            if (cover == null && resolveFailed && key.equals(lastPushedKey)) { coverRetryAt = System.currentTimeMillis() + 10000L; coverMissed = true; if (!first) return; }
             final boolean hide = HIDDEN.equals(cover);   // the jacket filter: no cover of any kind, the slideshow plays for this song
             if (hide) cover = null;
             if (!hide && cover == null && speakerArt != null && !speakerArt.isEmpty()) cover = speakerArt;
@@ -1122,6 +1158,7 @@ public class MainActivity extends Activity {
     }
 
     private static final String HIDDEN = "(hidden)";
+    private volatile boolean resolveFailed = false;
     /** POST title/artist/album to the broker /resolve endpoint; return the cover URL or null. */
     private String resolveCover(String title, String artist, String album) {
         try {
@@ -1146,6 +1183,7 @@ public class MainActivity extends Activity {
             return cover.replace("\\/", "/");
         } catch (Exception e) {
             log("  resolve error: " + e);
+            resolveFailed = true;
             return null;
         }
     }
