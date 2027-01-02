@@ -119,7 +119,9 @@ public class DisplayServer {
     private boolean idle() { return hidden || (title.isEmpty() && artist.isEmpty()); }
 
     public DisplayServer(String html, Log log) {
-        this.html = html != null ? html : "<html><body>no engine</body></html>";
+        // Sticks with an old web engine (before 2020) do not know the "inset" shorthand and would draw the art in a corner with
+        // no background, so spell it out. Same meaning everywhere; the shared engine file itself stays untouched.
+        this.html = html != null ? html.replace("inset:0", "top:0;right:0;bottom:0;left:0") : "<html><body>no engine</body></html>";
         this.log = log;
     }
 

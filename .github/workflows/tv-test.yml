@@ -39,6 +39,7 @@ jobs:
           sudo ip addr add 10.99.0.1/32 dev lo; sudo ip addr add 10.99.0.2/32 dev lo
           nohup python3 test/tv/fake.py > fake.log 2>&1 &
           sleep 2; cat fake.log
+          pip3 install --break-system-packages -q pillow || pip3 install -q pillow
       - uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: ${{ matrix.api }}

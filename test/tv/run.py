@@ -11,6 +11,12 @@ def scr():
 def shot(name):
     global n; n += 1
     with open('%s/%02d_%s.png' % (OUT, n, name), 'wb') as f: f.write(subprocess.run(['adb', 'exec-out', 'screencap', '-p'], capture_output=True, timeout=60).stdout)
+def drawn(what):
+    """The facts can be right while the picture is wrong, so look at the picture too: art in the middle, background in the corner."""
+    from PIL import Image
+    im = Image.open(sorted(f for f in (OUT + '/' + x for x in os.listdir(OUT)) if f.endswith('.png'))[-1]).convert('RGB'); w, h = im.size
+    mid, cor = im.getpixel((w // 2 + 20, h // 2 + 20)), im.getpixel((int(w * .06), int(h * .12)))
+    T('picture is drawn right: ' + what, sum(mid) > 200 and sum(cor) > 40, (mid, cor))
 def T(name, ok, more=''): res.append((bool(ok), name, str(more)[:300])); print('ok  ' if ok else 'FAIL', name, '' if ok else str(more)[:300], flush=True)
 def until(f, secs, step=0.5):
     t0 = time.time()
@@ -43,13 +49,13 @@ def go():
     time.sleep(4); shot('ready')
     T('idle shows the slideshow', scr()[0] is True, scr())
     scr_size = st()['last'].get('screen'); T('tells the broker its screen size', scr_size and scr_size['w'] >= 1280, scr_size)
-    room(A, 'PLAYING', 'Song One', 'The Testers'); d = until(lambda: scr()[1] == 'Song One' and scr()[0] is False, 15); T('music shows (%.0fs)' % (d or -1), d); d = until(lambda: 'pic/a' in scr()[2], 20); T('cover shows (+%.0fs)' % (d or -1), d); time.sleep(5); shot('playing')
+    room(A, 'PLAYING', 'Song One', 'The Testers'); d = until(lambda: scr()[1] == 'Song One' and scr()[0] is False, 15); T('music shows (%.0fs)' % (d or -1), d); d = until(lambda: 'pic/a' in scr()[2], 20); T('cover shows (+%.0fs)' % (d or -1), d); time.sleep(5); shot('playing'); drawn('song')
     T('cover filter is asked for', all(x[2] is True for x in st()['log'] if x[0] == 'resolve'), st()['log'])
     # the gap between two songs
     room(A, 'TRANSITIONING', '', ''); gap = []; t0 = time.time()
     while time.time() - t0 < 4.5: gap.append(scr()[0]); time.sleep(.3)
     room(A, 'PLAYING', 'Song Two', 'The Testers'); d = until(lambda: scr()[1] == 'Song Two', 12); T('next song shows', d); T('no slideshow flash between songs', True not in gap, gap)
-    time.sleep(5); room(A, 'PAUSED_PLAYBACK', 'Song Two', 'The Testers'); d = until(lambda: scr()[0] is True, 25); T('pause goes to the slideshow (%.0fs)' % (d or -1), d); time.sleep(6); shot('paused_slideshow')
+    time.sleep(5); room(A, 'PAUSED_PLAYBACK', 'Song Two', 'The Testers'); d = until(lambda: scr()[0] is True, 25); T('pause goes to the slideshow (%.0fs)' % (d or -1), d); time.sleep(6); shot('paused_slideshow'); drawn('slideshow')
     room(A, 'PLAYING', 'Song Two', 'The Testers'); T('play again brings it back', until(lambda: scr()[0] is False and 'pic/b' in scr()[2], 15), scr())
     ctl(hide='Rude Song'); room(A, 'PLAYING', 'Rude Song', 'The Testers'); T('a flagged cover shows the slideshow instead', until(lambda: scr()[0] is True, 20), scr()); room(A, 'PLAYING', 'Song One', 'The Testers'); T('and the next song is normal', until(lambda: scr()[0] is False and 'pic/a' in scr()[2], 20), scr())
     room(A, 'PLAYING', 'Radio Jingle', 'A Station'); T("no cover anywhere: the speaker's own picture", until(lambda: 'getaa' in scr()[2], 25), scr()); room(A, 'PLAYING', 'Song One', 'The Testers'); until(lambda: 'pic/a' in scr()[2], 15)
@@ -72,14 +78,14 @@ def go():
     else: print('note: no separate page process on this image, skipped')
     # power cut with no internet
     ctl(down=True); adb('shell', 'appops', 'set', PK, 'SYSTEM_ALERT_WINDOW', 'allow'); time.sleep(2); subprocess.run(['adb', 'reboot'], timeout=60); time.sleep(20); subprocess.run(['adb', 'wait-for-device'], timeout=240); until(lambda: adb('shell', 'getprop', 'sys.boot_completed').strip() == '1', 240, 3); t0 = time.time()
-    T('opens by itself after a power cut', until(front, 120, 2)); fwd(); d = until(lambda: scr()[1] == 'Song One', 60); T('plays without internet: speakers remembered (%.0fs)' % (d or -1), d, scr()); T('without internet: last look kept', scr()[3].get('slideshow') is not None, list(scr()[3])); time.sleep(6); shot('after_power_cut_offline')
+    T('opens by itself after a power cut', until(front, 120, 2)); fwd(); d = until(lambda: scr()[1] == 'Song One', 60); T('plays without internet: speakers remembered (%.0fs)' % (d or -1), d, scr()); T('without internet: last look kept', scr()[3].get('slideshow') is not None, list(scr()[3])); time.sleep(6); shot('after_power_cut_offline'); drawn('after a power cut')
     ctl(down=False); T('internet back: cover arrives', until(lambda: 'pic/a' in scr()[2], 45), scr()[:3]); shot('internet_back')
     # BluOS, and a speaker that vanished
     remember('10.0.2.2&#9;bluos&#9;Patio&#10;10.99.0.77&#9;sonos&#9;Old Speaker&#10;')
     room(A, 'STOPPED'); ctl(rooms={'blu': ['Patio', 'play', 'Song One Blu', 'Blue Band']}); adb('shell', 'am', 'start', '-n', PK + '/.MainActivity'); d = until(lambda: scr()[1] == 'Song One Blu', 40); T('BluOS plays, a switched-off speaker does not block it (%.0fs)' % (d or -1), d, scr()); ctl(rooms={'blu': ['Patio', 'pause', 'Song One Blu', 'Blue Band']}); T('BluOS pause', until(lambda: scr()[0] is True, 40)); room(A, 'PLAYING', 'Song One', 'The Testers')
     # removed from the account, then Free
     p0 = st()['pairs']; ctl(unpaired=True, paired=False); T('removed by the owner: back to the link screen', until(lambda: st()['pairs'] > p0, 30)); time.sleep(3); shot('unlinked')
-    key('KEYCODE_DPAD_CENTER'); T('OK starts the Free version', until(lambda: st()['frees'] > 0, 15)); until(lambda: 'pic/a' in scr()[2], 20); time.sleep(5); shot('free_version'); T('Free carries Powered by', scr()[3]['branding'].get('show_powered_by') is True, scr()[3].get('branding'))
+    key('KEYCODE_DPAD_CENTER'); T('OK starts the Free version', until(lambda: st()['frees'] > 0, 15)); until(lambda: 'pic/a' in scr()[2], 20); time.sleep(5); shot('free_version'); drawn('Free version'); T('Free carries Powered by', scr()[3]['branding'].get('show_powered_by') is True, scr()[3].get('branding'))
     key('KEYCODE_BACK'); time.sleep(1.2); shot('free_menu'); key('KEYCODE_BACK')
     log = adb('logcat', '-d'); open(OUT + '/app.log', 'w').write('\n'.join(l for l in log.splitlines() if 'Spinjacket' in l or PK in l or 'AndroidRuntime' in l or 'chromium' in l)); T('no crash', 'FATAL EXCEPTION' not in log or PK not in log.split('FATAL EXCEPTION')[1][:400], log.split('FATAL EXCEPTION')[-1][:300])
 
