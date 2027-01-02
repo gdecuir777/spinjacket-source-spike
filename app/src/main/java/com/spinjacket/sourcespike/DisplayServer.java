@@ -17,11 +17,11 @@ import java.util.concurrent.Executors;
 
 /**
  * Minimal, dependency-free localhost HTTP server that serves the SpinJacket /tv
- * display engine (local_display.html) and feeds it now-playing state, exactly the
+ * display engine (shared display page) and feeds it now-playing state, exactly the
  * way the PC app's Flask server does at /localtv + /localtv/state. The WebView
  * loads http://127.0.0.1:<port>/localtv and polls /localtv/state every ~4s.
  *
- * This lets local_display.html run BYTE-FOR-BYTE identical to the PC/TV display -
+ * The page is the broker's own display (GET /display/engine), the same one every other screen shows -
  * the native layer only populates the state; the web engine does all the drawing.
  *
  * LOOK vs NOW-PLAYING (standalone design): the full render "look" (background,
@@ -39,7 +39,8 @@ public class DisplayServer {
 
     public interface Log { void line(String s); }
 
-    private final String html;              // local_display.html, loaded from assets
+    private volatile String html = "";     // the shared display page (generated from the broker, see MainActivity.checkEngine)
+    private volatile String build = "";    // its version; the page reloads itself when this changes
     private final Log log;
     private ServerSocket ss;
     private int port = -1;
@@ -74,10 +75,6 @@ public class DisplayServer {
     private volatile String composedPosMs = "0";
     private volatile String composedPosWall = "0";
     private volatile String composedDurMs = "0";
-    // EQ bars (decorative, play-state driven): whether eq_visualizer is on, and the bar colour
-    // (the title colour, so it follows album theming). Read from the broker-composed payload.
-    private volatile boolean composedEq = false;
-    private volatile String composedEqColor = "#048a9b";
     private volatile String composedBpm = "110";   // track tempo (from the broker/Deezer) so the EQ pulses to the beat
     // Per-screen settings QR (stick builds these from the broker settings_code; empty for non-Pro).
     private volatile String settingsQr = "", settingsUrl = "";
@@ -101,11 +98,31 @@ public class DisplayServer {
         this.rev++;
     }
 
-    // The link screen (/link): code + state for its page, and the logo it draws.
-    private volatile String linkHtml = "", linkCode = "", linkState = "connecting";
-    private volatile byte[] logoPng = new byte[0];
-    public void setLinkPage(String page, byte[] logo) { linkHtml = nz(page); if (logo != null) logoPng = logo; }
+    // Linking and the one-line messages are only FACTS here; the shared display page draws them.
+    private volatile boolean linking = false;
+    private volatile String linkCode = "", linkState = "connecting", notice = "";
+    private volatile long noticeUntil = 0;
+    public void setLinking(boolean on) { linking = on; if (on) { linkCode = ""; linkState = "connecting"; } rev++; }
     public void setLink(String code, String state) { linkCode = nz(code); linkState = nz(state); }
+    /** A short message for the viewer ("Looking for your speakers..."). ms = how long, 0 = until replaced. */
+    public void setNotice(String msg, long ms) { noticeUntil = ms > 0 ? System.currentTimeMillis() + ms : 0; notice = nz(msg); }
+    public String notice() { return noticeUntil > 0 && System.currentTimeMillis() > noticeUntil ? "" : notice; }
+    /** The same few facts go out with every answer, changed or not. */
+    private String facts() {
+        String out = "\"build\":\"" + esc(build) + "\",\"settings_qr\":\"" + esc(settingsQr) + "\",\"settings_url\":\"" + esc(settingsUrl) + "\",\"notice\":\"" + esc(notice()) + "\",";
+        if (linking) out += "\"link\":{\"code\":\"" + esc(linkCode) + "\",\"state\":\"" + esc(linkState) + "\",\"qr\":\"" + esc(linkCode.isEmpty() ? "" : brokerBase + "/qr?pair=" + linkCode) + "\"},";
+        return out;
+    }
+
+    /** Put a display page in service. An open page sees the new version on its next question and reloads itself. */
+    public void setHtml(String page) { asked = 0; html = page; build = buildOf(page); }
+    public String build() { return build; }
+    public static String buildOf(String page) {
+        int i = page.indexOf("__TV_BUILD='"), e = i < 0 ? -1 : page.indexOf("'", i + 12);
+        return e < 0 ? "" : page.substring(i + 12, e);
+    }
+    private volatile int asked = 0;          // state questions since this page was put in service and handed out
+    public int asked() { return asked; }
 
     // Free version: no account token. Only the built-in Spinjacket slides are fetched.
     private volatile boolean free = false;
@@ -115,13 +132,11 @@ public class DisplayServer {
     private volatile boolean hidden = false;
     public synchronized void setHidden(boolean h) { if (h != hidden) { hidden = h; rev++; } }
     public boolean hasLook() { return composed != null; }
-    public synchronized void clearLook() { composed = null; composedEq = false; composedArtistUrls = "[]"; composedArtistPending = false; settingsQr = ""; settingsUrl = ""; rev++; }
+    public synchronized void clearLook() { composed = null; composedArtistUrls = "[]"; composedArtistPending = false; settingsQr = ""; settingsUrl = ""; rev++; }
     private boolean idle() { return hidden || (title.isEmpty() && artist.isEmpty()); }
 
-    public DisplayServer(String html, Log log) {
-        // Sticks with an old web engine (before 2020) do not know the "inset" shorthand and would draw the art in a corner with
-        // no background, so spell it out. Same meaning everywhere; the shared engine file itself stays untouched.
-        this.html = html != null ? html.replace("inset:0", "top:0;right:0;bottom:0;left:0") : "<html><body>no engine</body></html>";
+    public DisplayServer(String page, Log log) {
+        setHtml(page);
         this.log = log;
     }
 
@@ -144,9 +159,6 @@ public class DisplayServer {
         this.composedPosMs      = npNum(payloadJson, "position_ms", "0");
         this.composedPosWall    = npNum(payloadJson, "pos_wall_ms", "0");
         this.composedDurMs      = npNum(payloadJson, "duration_ms", "0");
-        this.composedEq         = payloadJson != null && payloadJson.contains("\"equalizer\":true");
-        String _tc = jsonStr(payloadJson, "title_color");
-        this.composedEqColor    = (_tc == null || _tc.isEmpty()) ? "#048a9b" : _tc;
         this.composedBpm        = npNum(payloadJson, "bpm", "110");
         this.rev++;
     }
@@ -228,22 +240,12 @@ public class DisplayServer {
             }
 
             if (path.equals("/localtv") || path.equals("/localtv/") || path.equals("/")) {
+                asked = 1;
                 writeResponse(c, 200, "text/html; charset=utf-8", html.getBytes(StandardCharsets.UTF_8));
-            } else if (path.equals("/link")) {
-                writeResponse(c, 200, "text/html; charset=utf-8", linkHtml.getBytes(StandardCharsets.UTF_8));
-            } else if (path.equals("/link/state")) {
-                writeResponse(c, 200, "application/json; charset=utf-8", ("{\"code\":\"" + esc(linkCode) + "\",\"state\":\"" + esc(linkState)
-                        + "\",\"qr\":\"" + esc(linkCode.isEmpty() ? "" : brokerBase + "/qr?pair=" + linkCode) + "\"}").getBytes(StandardCharsets.UTF_8));
-            } else if (path.equals("/logo.png")) {
-                writeResponse(c, 200, "image/png", logoPng, "public, max-age=86400");
             } else if (path.equals("/localtv/state")) {
+                if (asked > 0) asked++;
                 writeResponse(c, 200, "application/json; charset=utf-8",
                         stateJson(param(query, "since")).getBytes(StandardCharsets.UTF_8));
-            } else if (path.equals("/localtv/eq")) {
-                // The #sjeq layer polls this for on/busy/color/bpm (it was never served before, so the
-                // EQ bars never turned on). Same fields the state branch splices in.
-                writeResponse(c, 200, "application/json; charset=utf-8",
-                        eqJson().getBytes(StandardCharsets.UTF_8));
             } else if (path.equals("/localtv/asset")) {
                 proxyAsset(c, query);
             } else if (path.equals("/localtv/action")) {
@@ -280,7 +282,7 @@ public class DisplayServer {
         } else if (!token.isEmpty() && !brokerBase.isEmpty()) {
             // Owner assets, pulled from this license's R2 via the pairing token.
             String kind = null;
-            if (name.equals("logo")) kind = "logo";
+            if (name.equals("logo") || name.startsWith("logo:")) kind = name;
             else if (name.equals("cover")) kind = "cover";
             else if (name.equals("scene")) kind = "scene:" + udec(param(query, "s"));
             else if (name.startsWith("slide:") || name.startsWith("pslide:") || name.startsWith("set:")) kind = name;   // idle/slideshow + content-set images (same R2 keys as the PC)
@@ -317,27 +319,12 @@ public class DisplayServer {
         }
     }
 
-    /** Standalone EQ feed for the #sjeq layer (/localtv/eq). No audio analyzer on the stick, so the
-     *  bars animate (busy) whenever the EQ is enabled and music is playing, pulsing to the track BPM. */
-    private String eqJson() {
-        boolean fallback = idle();
-        boolean eqOn = composedEq && !fallback;
-        return "{\"on\":" + eqOn + ",\"busy\":" + eqOn + ",\"color\":\"" + esc(composedEqColor)
-                + "\",\"bpm\":" + composedBpm + ",\"levels\":[]}";
-    }
-
     private String stateJson(String since) {
         long r = rev;
         boolean fallback = idle();
-        // EQ bars (decorative): the #sjeq layer polls /localtv/state for on/busy/color. The stick has
-        // no audio analyzer, so drive it by play-state - animate (busy) whenever the EQ is enabled and
-        // music is playing. Emitted in EVERY branch so it doesn't flicker between revision bumps.
-        boolean eqOn = composedEq && !fallback;
-        String eqFields = "\"on\":" + eqOn + ",\"busy\":" + eqOn + ",\"color\":\"" + esc(composedEqColor) + "\",\"bpm\":" + composedBpm + ",";
-        String sqFields = "\"settings_qr\":\"" + esc(settingsQr) + "\",\"settings_url\":\"" + esc(settingsUrl) + "\",";
         boolean changed = !String.valueOf(r).equals(since);
         if (!changed) {
-            return "{\"build\":\"local\"," + eqFields + sqFields + "\"changed\":false,\"revision\":\"" + r + "\"}";
+            return "{" + facts() + "\"changed\":false,\"revision\":\"" + r + "\"}";
         }
         String look = composed;
         if (look != null) {
@@ -354,7 +341,7 @@ public class DisplayServer {
             look = look.replace("\"showing_fallback\":true", "\"showing_fallback\":" + fallback)
                        .replace("\"showing_fallback\":false", "\"showing_fallback\":" + fallback);
             look = injectZones(look);
-            return "{\"build\":\"local\"," + eqFields + sqFields + "\"changed\":true,\"revision\":\"" + r + "\",\"payload\":" + look + "}";
+            return "{" + facts() + "\"changed\":true,\"revision\":\"" + r + "\",\"payload\":" + look + "}";
         }
         // Fallback minimal payload (pre-binding or broker unreachable): still shows the
         // cover on a plain gradient so the stick is never blank. Unlinked = Free, so it carries the Powered by mark.
@@ -365,7 +352,7 @@ public class DisplayServer {
             "\"text\":{\"show_track\":true,\"title_color\":\"#ffffff\",\"artist_color\":\"#cccccc\"}," +
             "\"branding\":{\"show_logo\":true,\"show_powered_by\":" + token.isEmpty() + "}," +
             "\"mode\":{\"display_mode\":\"standard\",\"showing_fallback\":" + fallback + "}}";
-        return "{\"build\":\"local\"," + eqFields + sqFields + "\"changed\":true,\"revision\":\"" + r + "\",\"payload\":" + payload + "}";
+        return "{" + facts() + "\"changed\":true,\"revision\":\"" + r + "\",\"payload\":" + payload + "}";
     }
 
     /** Overwrite the composed payload's zone placeholders with the stick's LIVE zone set, so the
@@ -430,7 +417,7 @@ public class DisplayServer {
                 "\"artist_images_pending\":" + composedArtistPending + "," +
                 "\"rotate_secs\":" + composedRotateSecs + "," +
                 "\"position_ms\":" + composedPosMs + ",\"pos_wall_ms\":" + composedPosWall + ",\"duration_ms\":" + composedDurMs + "," +
-                "\"is_spotify\":false}";
+                "\"bpm\":" + composedBpm + ",\"is_spotify\":false}";
     }
 
     // --- Pull fields out of the broker-composed now_playing block (no nested braces). ---

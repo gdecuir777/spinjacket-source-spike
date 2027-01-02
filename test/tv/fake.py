@@ -3,13 +3,14 @@ The emulator reaches this computer's loopback as 10.0.2.2. Extra rooms use 10.99
 import http.server, json, os, socket, struct, threading, zlib, html, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOOKS = json.load(open(HERE + '/looks.json'))
-S = {'paired': False, 'unpaired': False, 'down': False, 'look': 'pro', 'cmd': '', 'hide': '', 'sonos_on': True, 'log': [], 'last': {}, 'frees': 0, 'pairs': 0, 'states': 0,
+S = {'paired': False, 'unpaired': False, 'down': False, 'look': 'pro', 'cmd': '', 'hide': '', 'sonos_on': True, 'log': [], 'last': {}, 'frees': 0, 'pairs': 0, 'states': 0, 'engine': '', 'engine_gets': 0,
      'rooms': {'10.99.0.1': ['Living Room', 'STOPPED', '', ''], '10.99.0.2': ['Kitchen', 'STOPPED', '', ''], 'blu': ['Patio', 'stop', '', '']}}
 
 def png(r, g, b, n=600):
     row = lambda y: b'\0' + b''.join(bytes((max(0, r - y // 8), max(0, g - x // 8), b)) if (x // 75 + y // 75) % 2 else bytes((b, r, g)) for x in range(n))
     chunk = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
     return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', n, n, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(b''.join(row(y) for y in range(n)))) + chunk(b'IEND', b'')
+PAGE = open(HERE + '/../../app/src/main/assets/local_display.html', encoding='utf-8').read(); CUR = PAGE.split("__TV_BUILD='")[1].split("'")[0]
 PICS = {k: png(*c) for k, c in {'a': (230, 120, 60), 'b': (60, 200, 140), 'slide': (90, 110, 230), 'spk': (240, 210, 60)}.items()}
 
 class Base(http.server.BaseHTTPRequestHandler):
@@ -27,6 +28,9 @@ class Broker(Base):
         if S['down']: return self.send('', code=503)
         if p.startswith('/display/pair-status'): return self.send({'paired': True, 'token': 'tok1'} if S['paired'] else {'paired': False})
         if p.startswith('/qr'): return self.send('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#fff"/><path d="M1 1h3v3h-3zM6 1h3v3h-3zM1 6h3v3h-3zM6 6h1v1h-1zM8 8h1v1h-1z"/></svg>', 'image/svg+xml')
+        if p == '/display/engine':      # a newer display page; 'broken' is one whose code stops before it asks for anything
+            S['engine_gets'] += 1; h = PAGE.replace("__TV_BUILD='" + CUR, "__TV_BUILD='" + S['engine'])
+            return self.send(h.replace("  function pollState(){", "  null.x; function pollState(){", 1) if S['engine'] == 'broken' else h, 'text/html')
         if p.startswith('/pic/'): return self.send(PICS[p[5:]], 'image/png')
         if p.startswith('/display/asset'): return self.send(PICS['slide'], 'image/png') if 'slide' in p else self.send('', code=404)
         self.send('', code=404)
@@ -48,7 +52,7 @@ class Broker(Base):
             look = json.loads(json.dumps(LOOKS['free' if b.get('free') else S['look']])); n = b['now_playing']
             for k in ('title', 'artist', 'album', 'art_url'): look['now_playing'][k] = n.get(k, '')
             c, S['cmd'] = S['cmd'], ''
-            return self.send({'ok': True, 'payload': look, 'zone_cmd': c, 'settings_code': ''})
+            return self.send({'ok': True, 'payload': look, 'zone_cmd': c, 'settings_code': '', 'engine': S['engine'] or CUR})
         self.send('', code=404)
 
 def sonos(ip):

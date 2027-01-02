@@ -46,10 +46,10 @@ import java.util.concurrent.TimeUnit;
  * Spinjacket for Fire TV. Opens, links to the owner's account, finds the Sonos and BluOS speakers by itself and shows
  * what they play. No PC and no setup screen.
  *
- * HOW: a tiny localhost web server (DisplayServer) serves the shared display engine (local_display.html) at /localtv
+ * HOW: a tiny localhost web server (DisplayServer) serves the shared display page (made by the broker) at /localtv
  * and feeds it /localtv/state, the same contract the PC app uses. A WebView draws it. The broker composes the look and
  * picks the covers; this class reads the speakers, decides which room to follow, and owns the app shell:
- *   launch   -> link screen (/link) until the TV is linked or the owner picks the Free version -> display
+ *   launch   -> link screen until the TV is linked or the owner picks the Free version -> display
  *   speakers -> remembered between launches, searched for at start and quietly again from time to time
  *   Back     -> closes the picker if it is open, otherwise exits. Menu button -> room picker (engine).
  *   RULE     -> this class reads, resolves and feeds. What the viewer sees belongs to the shared display engine.
@@ -60,7 +60,6 @@ public class MainActivity extends Activity {
 
     private FrameLayout root;          // the physical screen
     private FrameLayout stage;         // everything we draw; turned 90 degrees for a sideways-mounted TV
-    private TextView statusView;       // one quiet line at the bottom ("Looking for your speakers...")
     private TextView diagView;         // hidden diagnostics
     private final java.util.ArrayDeque<String> logLines = new java.util.ArrayDeque<>();
 
@@ -183,8 +182,9 @@ public class MainActivity extends Activity {
         s.setMediaPlaybackRequiresUserGesture(false);
         web.setBackgroundColor(0);   // see-through until the page paints: the launch picture shows instead of black
         web.setWebViewClient(new WebViewClient() {
+            @Override public void onPageStarted(WebView v, String url, Bitmap icon) { menuOpen = false; }   // a fresh page has no picker open
             @Override public void onPageFinished(WebView v, String url) { if (url != null && url.startsWith("http://127.0.0.1")) v.setBackgroundColor(0xFF000000); }
-            @Override public void onReceivedError(WebView v, int code, String why, String url) { ui.postDelayed(MainActivity.this::showPage, 2000); }
+            @Override public void onReceivedError(WebView v, int code, String why, String url) { ui.postDelayed(() -> { if (web == v) v.loadUrl(url); }, 2000); }
             // Low-memory sticks can kill the page's process. Without this the whole app dies with it.
             @Override public boolean onRenderProcessGone(WebView v, android.webkit.RenderProcessGoneDetail d) {
                 log("display page was stopped by the system; starting it again");
@@ -208,8 +208,7 @@ public class MainActivity extends Activity {
         io.execute(() -> {
             for (int attempt = 0; server == null && attempt < 20; attempt++) {
                 try {
-                    DisplayServer d = new DisplayServer(asset("local_display.html"), this::log);
-                    d.setLinkPage(asset("link.html"), assetBytes("logo.png"));
+                    DisplayServer d = new DisplayServer(engine(), this::log);
                     d.setZoneAnswerListener(t -> pendingZoneTarget = t);
                     d.setBrokerAuth(BROKER, token);   // may be "" until linking completes
                     d.setFree(free);
@@ -225,20 +224,61 @@ public class MainActivity extends Activity {
         });
     }
 
+    // ---- the display page. It is made in ONE place (the broker) for every kind of screen. This app carries a starter copy and
+    //      fetches the newer one by itself whenever the broker says there is one, so a display change never needs an app update.
+    private java.io.File engineFile() { return new java.io.File(getFilesDir(), "display.html"); }
+    private static boolean engineOk(String h) { return h.length() > 60000 && h.contains("__SJ_HOST='firetv'") && h.contains("__sjKey=") && h.contains("/localtv/state") && h.trim().endsWith("</html>"); }
+    private String engine() throws Exception {
+        if (prefs.getInt("sj_engine_app", 0) == BuildConfig.VERSION_CODE) try (InputStream is = new java.io.FileInputStream(engineFile())) {
+            String h = new String(readAll(is), "UTF-8");
+            if (engineOk(h)) return h;
+        } catch (Exception e) { /* none saved: the starter copy */ }
+        return asset("local_display.html");
+    }
+    private volatile String engineSkip = "";      // a version that did not work here, or that we already tried
+    private void checkEngine(final String want) {
+        final DisplayServer d = server;
+        if (d == null || want == null || want.isEmpty() || want.equals(d.build()) || want.equals(engineSkip)) return;
+        engineSkip = want;
+        if (want.equals(prefs.getString("sj_engine_bad", ""))) return;
+        Thread th = new Thread(() -> {
+            try {
+                String h = httpGet(BROKER + "/display/engine", 20000);
+                if (!engineOk(h)) { log("display update: not usable, keeping the current one"); return; }
+                d.setHtml(h);
+                log("display updated to " + d.build());
+                // Give it 25 seconds to open and ask for its content. If it never does, go back to the starter copy.
+                for (int i = 0; i < 25; i++) { nap(1000); if (!started || server != d) return; if (d.asked() > 4) { saveEngine(h); return; } }
+                log("display update did not start; going back");
+                prefs.edit().putString("sj_engine_bad", want).apply();
+                engineFile().delete();
+                d.setHtml(asset("local_display.html"));
+                ui.post(() -> { if (web != null) web.reload(); });
+            } catch (Exception e) { log("display update: " + e); nap(60000); engineSkip = ""; }
+        }, "sj-engine");
+        th.setDaemon(true);
+        th.start();
+    }
+    private void saveEngine(String h) throws Exception {
+        java.io.File t = new java.io.File(getFilesDir(), "display.tmp");
+        try (OutputStream os = new java.io.FileOutputStream(t)) { os.write(h.getBytes("UTF-8")); }
+        if (t.renameTo(engineFile())) prefs.edit().putInt("sj_engine_app", BuildConfig.VERSION_CODE).apply();
+    }
+
     private String asset(String name) throws Exception { return new String(assetBytes(name), "UTF-8"); }
     private byte[] assetBytes(String name) throws Exception { try (InputStream is = getAssets().open(name)) { return readAll(is); } }
 
-    /** The one place that decides what is on screen: the link screen, or the display. */
+    /** One page for everything: it shows the link screen, the music or the slideshow from the facts DisplayServer gives it. */
     private void showPage() {
         if (!ready || server == null || web == null) return;
         displaying = free || !token.isEmpty();
-        menuOpen = false;     // a fresh page has no picker open; a stale "open" would swallow the Back button
-        web.loadUrl("http://127.0.0.1:" + server.getPort() + (displaying ? "/localtv" : "/link"));
+        server.setLinking(!displaying);
+        if (web.getUrl() == null || !web.getUrl().startsWith("http://127.0.0.1")) { menuOpen = false; web.loadUrl("http://127.0.0.1:" + server.getPort() + "/localtv"); }
         web.requestFocus();
         hideSystemUi();
         if (displaying) ui.postDelayed(() -> {
             String names; synchronized (roomNames) { names = android.text.TextUtils.join(", ", roomNames.values()); }
-            if (displaying && lastPushedKey.isEmpty() && (statusView == null || statusView.getVisibility() != View.VISIBLE))
+            if (displaying && server != null && lastPushedKey.isEmpty() && server.notice().isEmpty())
                 status(names.isEmpty() ? "Looking for your speakers..." : "Ready. Play some music on " + clip(names, 90) + ".", names.isEmpty() ? 0 : 12000);
         }, 3000);
     }
@@ -374,8 +414,11 @@ public class MainActivity extends Activity {
         if (look.equals(keptLook)) return;
         keptLook = look;
         prefs.edit().putString("sj_look", look).apply();
-        final boolean p = look.contains("\"is_portrait\":true");
-        ui.post(() -> { if (p != sideways) { sideways = p; shapeStage(); } });
+        // The two switches that belong to the TV itself. They are set in the phone menu, like everything else.
+        boolean auto = !look.contains("\"device\":{\"autostart\":false"), flip = look.contains("\"turn\":270");
+        final boolean p = look.contains("\"is_portrait\":true"), turned = flip != prefs.getBoolean("sj_flip", false);
+        prefs.edit().putBoolean("sj_autostart", auto).putBoolean("sj_flip", flip).apply();
+        ui.post(() -> { if (p != sideways || turned) { sideways = p; shapeStage(); } });
     }
 
     private volatile int screenW = 1920, screenH = 1080;
@@ -389,32 +432,11 @@ public class MainActivity extends Activity {
         stage.setRotation(turn ? (prefs.getBoolean("sj_flip", false) ? 270 : 90) : 0);
     }
 
-    // ------------------------------------------------------------ status line + Back menu
-    private final Runnable statusOff = this::hideStatus;
-    private void status(final String msg, final long ms) {
-        ui.post(() -> {
-            if (!displaying) return;
-            if (statusView == null) {
-                statusView = new TextView(this);
-                statusView.setTextColor(0xFFEAF2FB); statusView.setTextSize(16); statusView.setPadding(dp(18), dp(11), dp(18), dp(11));
-                statusView.setBackground(box(0xE60D1626, 0xFF22304A, 12));
-                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-                lp.setMargins(dp(48), 0, dp(48), dp(36));
-                stage.addView(statusView, lp);
-            }
-            statusView.setText(msg); statusView.setVisibility(View.VISIBLE);
-            ui.removeCallbacks(statusOff);
-            if (ms > 0) ui.postDelayed(statusOff, ms);
-        });
-    }
-    private void hideStatus() { ui.removeCallbacks(statusOff); if (statusView != null) statusView.setVisibility(View.GONE); }
+    /** A short message for the viewer. The display page draws it; it goes away by itself after ms (0 = stays until the next one). */
+    private void status(String msg, long ms) { DisplayServer d = server; if (d != null) d.setNotice(msg, ms); }
+    private void hideStatus() { status("", 0); }
 
     private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
-    private android.graphics.drawable.GradientDrawable box(int fill, int line, int radius) {
-        android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable();
-        g.setColor(fill); g.setStroke(Math.max(1, dp(1)), line); g.setCornerRadius(dp(radius));
-        return g;
-    }
     /** JS bridge: the engine calls SJHost.onMenuState(open) when its speaker picker/prompt shows or hides. */
     private class SJHost {
         @JavascriptInterface
@@ -820,7 +842,7 @@ public class MainActivity extends Activity {
             }
             return;
         }
-        ui.post(this::hideStatus);
+        hideStatus();
 
         // 2b. Explicit user choice (prompt answer): follow that zone regardless of priority, so a
         //     higher-priority room can't override what the owner picked. Released only when the chosen
@@ -1376,6 +1398,7 @@ public class MainActivity extends Activity {
         if ("__rescan__".equals(cmd)) searchNow();
         else if (cmd != null && !cmd.isEmpty()) pendingZoneTarget = cmd;
         unlinked = 0;
+        checkEngine(between(res, "\"engine\":\"", "\""));
         String scode = between(res, "\"settings_code\":\"", "\"");
         lastSettingsCode = (scode == null ? "" : scode);   // empty for non-Pro -> no QR shown
         return extractJsonObject(res, "\"payload\":");

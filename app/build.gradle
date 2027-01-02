@@ -10,8 +10,8 @@ android {
         applicationId "com.spinjacket.sourcespike"
         minSdk 22
         targetSdk 34
-        versionCode 3
-        versionName "1.1"
+        versionCode 4
+        versionName "1.2"
         // The real addresses. The emulator test (.github/workflows/tv-test.yml) points them at its pretend broker and speakers.
         buildConfigField "String", "BROKER", "\"${project.findProperty('sjBroker') ?: 'https://connect.spinjacket.com'}\""
         buildConfigField "String", "SSDP_HOST", "\"${project.findProperty('sjSsdp') ?: '239.255.255.250'}\""

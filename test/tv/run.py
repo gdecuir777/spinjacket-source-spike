@@ -8,6 +8,8 @@ def scr():
     """What the display engine is being told right now."""
     try: d = json.load(urllib.request.urlopen('http://127.0.0.1:47811/localtv/state?since=x', timeout=5)); p = d['payload']; return p['mode']['showing_fallback'], p['now_playing'].get('title', ''), p['now_playing'].get('art_url', ''), p
     except Exception as e: return None, '', '', {'err': str(e)}
+def raw(): return json.load(urllib.request.urlopen('http://127.0.0.1:47811/localtv/state?since=x', timeout=5))
+def pref(k): x = adb('shell', 'run-as', PK, 'cat', '/data/data/%s/shared_prefs/spinjacket.xml' % PK); return next((l.strip() for l in x.splitlines() if '"%s"' % k in l), '')
 def shot(name):
     global n; n += 1
     with open('%s/%02d_%s.png' % (OUT, n, name), 'wb') as f: f.write(subprocess.run(['adb', 'exec-out', 'screencap', '-p'], capture_output=True, timeout=60).stdout)
@@ -41,8 +43,8 @@ def remember(rows):
 def go():
     adb('logcat', '-c'); adb('install', '-r', '-g', 'app.apk', t=180); fwd()
     adb('shell', 'monkey', '-p', PK, '-c', 'android.intent.category.LEANBACK_LAUNCHER', '1'); time.sleep(0.8); shot('launch_picture')
-    T('asks for a link code by itself', until(lambda: st()['pairs'] >= 1, 40)); time.sleep(4); shot('link_screen')
-    ctl(paired=True); T('moves on by itself once linked', until(lambda: st()['last'].get('token') == 'tok1', 15))
+    T('asks for a link code by itself', until(lambda: st()['pairs'] >= 1, 40)); time.sleep(4); shot('link_screen'); T('link screen has the code', raw().get('link', {}).get('code') == 'KUR3', raw().get('link'))
+    ctl(paired=True); T('moves on by itself once linked', until(lambda: st()['last'].get('token') == 'tok1', 15)); time.sleep(2); T('link screen is gone', 'link' not in raw()); T('says it is looking for speakers', raw().get('notice'), raw().get('notice')); shot('looking')
     found = until(lambda: len(st()['last'].get('sonos_zones', [])) >= 2, 40)
     if not found and API == '28': print('note: this emulator puts its own router in front and hides the speakers\' replies; adding the rooms by hand'); remember('10.99.0.1&#9;sonos&#9;Living Room&#10;10.99.0.2&#9;sonos&#9;Kitchen&#10;'); adb('shell', 'am', 'start', '-n', PK + '/.MainActivity'); until(lambda: len(st()['last'].get('sonos_zones', [])) >= 2, 20)
     else: T('finds the speakers by itself', found, st()['last'])
@@ -70,7 +72,10 @@ def go():
     adb('shell', 'am', 'start', '-n', PK + '/.MainActivity'); T('opens again with the music', until(lambda: scr()[0] is False and 'pic/a' in scr()[2], 25), scr()[:3]); time.sleep(3)
     for _ in range(5): key('KEYCODE_MEDIA_PLAY_PAUSE')
     time.sleep(1); shot('diagnostics'); key('KEYCODE_BACK')
-    ctl(look='medium'); time.sleep(8); shot('medium_with_bars'); ctl(look='portrait'); time.sleep(9); shot('portrait'); ctl(look='pro'); time.sleep(8)
+    ctl(look='medium'); time.sleep(8); shot('medium_with_bars'); ctl(look='portrait'); time.sleep(9); shot('portrait'); ctl(look='portrait_left'); time.sleep(9); shot('portrait_other_way'); ctl(look='no_auto'); T('phone switch: do not start by itself', until(lambda: 'false' in pref('sj_autostart'), 20), pref('sj_autostart')); ctl(look='pro'); T('and on again', until(lambda: 'true' in pref('sj_autostart'), 20)); time.sleep(3)
+    # the display page updates itself
+    was = raw()['build']; ctl(engine='dNEWER'); d = until(lambda: raw()['build'] == 'dNEWER', 25); T('a newer display is fetched by itself (%.0fs)' % (d or -1), d, raw()['build']); time.sleep(8); T('and is kept', pref('sj_engine_app') != '', pref('sj_engine_app')); shot('newer_display'); drawn('newer display')
+    ctl(engine='broken'); until(lambda: raw()['build'] == 'broken', 25); d = until(lambda: raw()['build'] == was, 60); T('a broken one is thrown out by itself (%.0fs)' % (d or -1), d, raw()['build']); time.sleep(6); shot('after_broken_display'); drawn('after a broken display'); ctl(engine='')
     # Home and back
     key('KEYCODE_HOME'); time.sleep(5); a = st()['states']; time.sleep(8); b = st()['states']; T('quiet while another app is open', b - a <= 1, (a, b)); adb('shell', 'am', 'start', '-n', PK + '/.MainActivity'); T('comes back with the music', until(lambda: st()['states'] > b and scr()[0] is False, 20)); time.sleep(3); shot('after_home')
     # a dead web page process
@@ -90,7 +95,7 @@ def go():
     key('KEYCODE_DPAD_CENTER'); T('OK starts the Free version', until(lambda: st()['frees'] > 0, 15)); until(lambda: 'pic/a' in scr()[2], 20); time.sleep(5); shot('free_version'); drawn('Free version'); T('Free carries Powered by', scr()[3]['branding'].get('show_powered_by') is True, scr()[3].get('branding'))
     ctl(unpaired=False, paired=False); key('KEYCODE_MENU'); time.sleep(5); shot('free_link_offer'); T('Free: the picker offers a link code', 'pair=KUR3' in json.load(urllib.request.urlopen('http://127.0.0.1:47811/localtv/state?since=x', timeout=5)).get('settings_qr', ''))
     ctl(paired=True); T('Free TV becomes linked after the scan', until(lambda: st()['last'].get('token') == 'tok1', 15), st()['last']); time.sleep(6); shot('linked_from_free')
-    key('KEYCODE_BACK'); T('Back exits right after linking', until(lambda: not front(), 5)); adb('shell', 'am', 'start', '-n', PK + '/.MainActivity'); time.sleep(8)
+    T('no link screen left', 'link' not in raw()); key('KEYCODE_BACK'); T('Back exits right after linking', until(lambda: not front(), 5)); adb('shell', 'am', 'start', '-n', PK + '/.MainActivity'); time.sleep(8)
     ctl(unpaired=True, paired=False); time.sleep(12); key('KEYCODE_BACK'); T('Back exits from the link screen too', until(lambda: not front(), 5))
     log = adb('logcat', '-d'); open(OUT + '/app.log', 'w').write('\n'.join(l for l in log.splitlines() if 'Spinjacket' in l or PK in l or 'AndroidRuntime' in l or 'chromium' in l)); T('no crash', 'FATAL EXCEPTION' not in log or PK not in log.split('FATAL EXCEPTION')[1][:400], log.split('FATAL EXCEPTION')[-1][:300])
 
