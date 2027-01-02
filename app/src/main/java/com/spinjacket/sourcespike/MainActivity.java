@@ -232,6 +232,7 @@ public class MainActivity extends Activity {
     private void showPage() {
         if (!ready || server == null || web == null) return;
         displaying = free || !token.isEmpty();
+        menuOpen = false;     // a fresh page has no picker open; a stale "open" would swallow the Back button
         web.loadUrl("http://127.0.0.1:" + server.getPort() + (displaying ? "/localtv" : "/link"));
         web.requestFocus();
         hideSystemUi();
