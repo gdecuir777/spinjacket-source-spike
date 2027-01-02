@@ -66,6 +66,9 @@ public class DisplayServer {
     private volatile String composedArtMode = "album";
     private volatile String composedArtistUrls = "[]";
     private volatile String composedRotateSecs = "10";
+    // True while the broker is still looking up this artist's photos (or a new artist just started),
+    // so the engine waits on a neutral background instead of flashing the jacket.
+    private volatile boolean composedArtistPending = false;
     // 2c: carry playback position/duration + the device wall-clock at the read, so the engine
     // interpolates synced lyrics against its own (same-device) clock between polls.
     private volatile String composedPosMs = "0";
@@ -110,10 +113,14 @@ public class DisplayServer {
 
     /** Set the broker-composed look payload (JSON object string). Bumps rev so the
      *  engine re-renders on its next poll. */
-    public void setComposed(String payloadJson) {
+    public synchronized void setComposed(String payloadJson, String forArtist) {
         this.composed = payloadJson;
         this.composedArtMode    = npStr(payloadJson, "art_mode", "album");
-        this.composedArtistUrls = npArr(payloadJson, "artist_image_urls");
+        // Photos are only accepted for the artist that is on screen right now.
+        if (nz(forArtist).equals(this.artist)) {
+            this.composedArtistUrls = npArr(payloadJson, "artist_image_urls");
+            this.composedArtistPending = npSeg(payloadJson).contains("\"artist_images_pending\":true");
+        }
         this.composedRotateSecs = npNum(payloadJson, "rotate_secs", "10");
         this.composedPosMs      = npNum(payloadJson, "position_ms", "0");
         this.composedPosWall    = npNum(payloadJson, "pos_wall_ms", "0");
@@ -143,7 +150,11 @@ public class DisplayServer {
     }
 
     /** Called by the LAN reader when the track (or its resolved cover) changes. */
-    public void update(String title, String artist, String album, String artUrl) {
+    public synchronized void update(String title, String artist, String album, String artUrl) {
+        if (!nz(artist).equals(this.artist)) {   // new artist: the previous artist's photos must not carry over
+            this.composedArtistUrls = "[]";
+            this.composedArtistPending = !nz(artist).isEmpty();
+        }
         this.title = nz(title);
         this.artist = nz(artist);
         this.album = nz(album);
@@ -385,6 +396,7 @@ public class DisplayServer {
                 "\"art_url\":\"" + esc(artUrl) + "\"," +
                 "\"art_mode\":\"" + esc(composedArtMode) + "\"," +
                 "\"artist_image_urls\":" + composedArtistUrls + "," +
+                "\"artist_images_pending\":" + composedArtistPending + "," +
                 "\"rotate_secs\":" + composedRotateSecs + "," +
                 "\"position_ms\":" + composedPosMs + ",\"pos_wall_ms\":" + composedPosWall + ",\"duration_ms\":" + composedDurMs + "," +
                 "\"is_spotify\":false}";

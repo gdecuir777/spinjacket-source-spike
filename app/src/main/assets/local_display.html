@@ -325,7 +325,9 @@
     if(promoPhase===null){ promoPhase='delay'; if(promoTimer) clearTimeout(promoTimer); promoTimer=setTimeout(promoArt, Math.max(0,(M.promo_initial_delay||0))*1000); }
   }
   var artTimer=null, artIdx=0, artShowingArtist=false, artMode='album', artUrls=[], artAlbum='', artPrevAlbum='', artPrevArtist='', _artModePrev='', _spotBgCur='';
-  function stopArtRotate(){ if(artTimer){ clearTimeout(artTimer); artTimer=null; } artShowingArtist=false; }
+  var _swapTok=0, _swapImg=null, _artistShown='', _rotMs=10000;
+  function stopArtRotate(){ if(artTimer){ clearTimeout(artTimer); artTimer=null; } artShowingArtist=false; _swapTok++; }
+  function artIv(){ return _promoArtIvMs||_rotMs; }
   var artTrans='crossfade';
   var slideTrans='crossfade';
   var TR_SUPP={none:1,crossfade:1,slide_left:1,slide_right:1,slide_up:1,slide_down:1,zoom_in:1,zoom_out:1,spin:1,flip:1,blur_swap:1,bars_h:1,bars_v:1,eq_fade:1,shatter:1};
@@ -339,6 +341,7 @@
     if(t==='random'){ t=TR_POOL[Math.floor(Math.random()*TR_POOL.length)]; }
     if(!TR_SUPP[t]){ t='crossfade'; }         // unknown id -> crossfade
     var apply=function(){
+      if(a.id==='art' && a.getAttribute('data-url')!==u) return;
       for(var i=0;i<TR_POOL.length;i++){ a.classList.remove('anim-'+TR_POOL[i]); }
       a.src=u; a.style.opacity=1;
       if(t==='none'){ return; }
@@ -370,6 +373,7 @@
     var started=false;
     function start(){
       if(started) return; started=true;
+      if(imgEl.id==='art' && imgEl.getAttribute('data-url')!==url) return;
       var W=imgEl.offsetWidth||host.clientWidth||window.innerWidth, H=imgEl.offsetHeight||host.clientHeight||window.innerHeight;
       var _ax=imgEl.offsetLeft||0, _ay=imgEl.offsetTop||0;   // confine tiles to the JACKET box, not the whole screen
       var iw=im.naturalWidth||W, ih=im.naturalHeight||H;
@@ -419,7 +423,8 @@
       });
       setTimeout(function(){
         for(var i=0;i<TR_POOL.length;i++){ imgEl.classList.remove('anim-'+TR_POOL[i]); }
-        imgEl.src=url; imgEl.style.opacity=1;
+        if(imgEl.id!=='art'){ imgEl.src=url; imgEl.style.opacity=1; }
+        else if(imgEl.getAttribute('data-url')===url){ noAnim(imgEl, function(){ imgEl.src=url; imgEl.style.opacity=1; }); }
         try{ host.removeChild(layer); }catch(e){}
       }, dur+maxDelay+80);
     }
@@ -503,65 +508,80 @@
       // commit to the real art element once the hero has finished growing
       setTimeout(function(){
         var a=document.getElementById('art');
-        a.setAttribute('data-url', newUrl); a.src=newUrl; a.style.opacity=1;
-        for(var i=0;i<TR_POOL.length;i++){ a.classList.remove('anim-'+TR_POOL[i]); }
+        if(a.getAttribute('data-url')===newUrl){
+          for(var i=0;i<TR_POOL.length;i++){ a.classList.remove('anim-'+TR_POOL[i]); }
+          noAnim(a, function(){ a.src=newUrl; a.style.opacity=1; });
+        }
         if(layer.parentNode) layer.parentNode.removeChild(layer);
         if(done) done();
       }, 760+980);
     }, pileDone+holdMs);
   }
 
+  function noAnim(a, fn){ a.style.transition='none'; fn(); void a.offsetWidth; a.style.transition=''; }
+  function clearAnim(a){ for(var i=0;i<TR_POOL.length;i++){ a.classList.remove('anim-'+TR_POOL[i]); } }
+  function setKind(a, isArtist){ a.classList.toggle('artistimg', !!isArtist); a.setAttribute('data-kind', isArtist?'artist':'album'); }
+  // Picture and box size always change together, never one before the other.
+  function swapArt(u, isArtist){
+    var a=document.getElementById('art');
+    if(a.getAttribute('data-url')===u && a.classList.contains('artistimg')===!!isArtist) return;
+    var tok=++_swapTok, im=new Image(); _swapImg=im;
+    var go=function(){
+      if(tok!==_swapTok) return;
+      noAnim(a, function(){ clearAnim(a); a.setAttribute('data-url', u); setKind(a, isArtist); a.src=u; a.style.opacity=1; sizeArt(); });
+      updateNowSpin();
+    };
+    im.onload=function(){ if(im.decode){ im.decode().then(go, go); } else { go(); } };
+    im.src=u;
+  }
   function setArt(u, isArtist, rotateSwap){
     var a=document.getElementById('art');
-    if(u && a.getAttribute('data-url')!==u){
-      if(rotateSwap){
-        // Within-song rotation swap: INSTANT cut, no transition/crossfade. The
-        // configured transition is reserved for an actual SONG CHANGE (GDe 2026-10-30).
-        a.setAttribute('data-url', u);
-        for(var _ti=0;_ti<TR_POOL.length;_ti++){ a.classList.remove('anim-'+TR_POOL[_ti]); }
-        a.src=u; a.style.opacity=1;
-      } else if(artTrans==='crate_shuffle' && !isArtist){
-        pushCover(a.getAttribute('data-url'));   // outgoing cover joins the pile pool
-        a.setAttribute('data-url', u);
-        runCrateShuffle(u, function(){ pushCover(u); });
-      } else if(isArtist){
-        // Artist photos ALWAYS crossfade — the jacket transitions (flip/zoom/bars/
-        // shatter) are built for album COVERS and flash on a full-screen artist
-        // photo. Preload first so the fade has the image ready (no blank/flash
-        // before it appears), then do a plain crossfade.
-        a.setAttribute('data-url', u);
-        var _aim=new Image();
-        var _ashow=function(){
-          for(var i=0;i<TR_POOL.length;i++){ a.classList.remove('anim-'+TR_POOL[i]); }
-          a.src=u; a.style.opacity=1; void a.offsetWidth; a.classList.add('anim-crossfade');
-        };
-        _aim.onload=_ashow; _aim.onerror=_ashow; _aim.src=u;
-      } else {
-        a.setAttribute('data-url', u);
-        applyImgTransition(a, u, artTrans);   // preloads, then swaps+animates (+ its own safety net)
-      }
+    if(!u) return;
+    if(rotateSwap){ swapArt(u, isArtist); return; }
+    var prev=a.getAttribute('data-url');
+    if(prev===u) return;
+    _swapTok++;
+    var fromArtist=a.classList.contains('artistimg');
+    a.setAttribute('data-url', u); a.setAttribute('data-kind', isArtist?'artist':'album');
+    if(isArtist || fromArtist || !prev){   // load first, so an old picture can never fade back in
+      var im=new Image(); _swapImg=im;
+      var ready=function(){
+        if(a.getAttribute('data-url')!==u) return;
+        if(isArtist){
+          noAnim(a, function(){ clearAnim(a); setKind(a, true); a.src=u; a.style.opacity=1; sizeArt(); });
+          a.classList.add('anim-crossfade'); updateNowSpin(); return;
+        }
+        noAnim(a, function(){ clearAnim(a); a.style.opacity=0; setKind(a, false); a.src=u; sizeArt(); });
+        updateNowSpin();
+        var t=artTrans;
+        if(t==='crate_shuffle'){ runCrateShuffle(u, function(){ pushCover(u); }); return; }
+        if(t==='random'){ t=TR_POOL[Math.floor(Math.random()*TR_POOL.length)]; }
+        if(GRID_TR[t]){ runGridTransition(a, u, t); return; }
+        noAnim(a, function(){ a.style.opacity=1; });
+        applyImgTransition(a, u, t);
+      };
+      im.onload=ready; im.onerror=ready; im.src=u;
+    } else if(artTrans==='crate_shuffle'){
+      pushCover(prev);
+      runCrateShuffle(u, function(){ pushCover(u); });
+    } else {
+      applyImgTransition(a, u, artTrans);
     }
-    if(isArtist){ a.classList.add('artistimg'); } else { a.classList.remove('artistimg'); }
   }
   function artNeutral(){
-    // Blank the artist-image element (fade out, no jacket) while the broker is still looking up
-    // the artist's Fanart, so a slow change never flashes the old artist or the jacket. The big
-    // jacket shows only once the artist is CONFIRMED to have none. (GDe 2027-01-01)
     var a=document.getElementById('art'); if(!a) return;
-    a.style.opacity=0; a.removeAttribute('data-url'); a.classList.remove('artistimg');
-    for(var _ti=0;_ti<TR_POOL.length;_ti++){ a.classList.remove('anim-'+TR_POOL[_ti]); }
+    _swapTok++;
+    noAnim(a, function(){ clearAnim(a); a.style.opacity=0; a.removeAttribute('data-url'); setKind(a, false); sizeArt(); });
   }
   function artTick(){
     if(artMode==='artist'){
-      if(artUrls.length){ artIdx=(artIdx+1)%artUrls.length; setArt(artUrls[artIdx], true, true); }
+      if(artUrls.length>1){ artIdx=(artIdx+1)%artUrls.length; setArt(artUrls[artIdx], true, true); }
     } else if(artMode==='rotate'){
       artShowingArtist=!artShowingArtist;
       if(artShowingArtist && artUrls.length){ artIdx=(artIdx+1)%artUrls.length; setArt(artUrls[artIdx], true, true); }
       else { setArt(artAlbum, false, true); }
     }
-    sizeArt();
-    updateNowSpin();
-    artTimer=setTimeout(artTick, _promoArtIvMs||15000);
+    artTimer=setTimeout(artTick, artIv());
   }
   function spotTick(){
     if(artMode!=='spotlight'){ artTimer=null; return; }   // mode changed -> stop, do not reschedule
@@ -569,7 +589,7 @@
       artIdx=(artIdx+1)%artUrls.length;
       try{ setSpotBg(artUrls[artIdx]); }catch(e){}
     }
-    artTimer=setTimeout(spotTick, 15000);
+    artTimer=setTimeout(spotTick, artIv());
   }
   function setSpotBg(u){
     // Preload-then-crossfade the Spotlight background so it matches the smooth
@@ -581,13 +601,13 @@
     var im=new Image();
     im.onload=function(){
       if(u!==_spotBgCur) return;                 // a newer swap already won
-      var ov=document.createElement('div');
+      var ov=document.createElement('div'); ov.className='spotov';
       ov.style.cssText='position:absolute;inset:0;background-size:cover;background-position:center;z-index:1;opacity:0;transition:opacity .55s ease;filter:brightness(.5);background-image:url("'+u+'")';
       if(_b.parentNode) _b.parentNode.insertBefore(ov, _b.nextSibling);
       void ov.offsetWidth; ov.style.opacity='1';
-      setTimeout(function(){ try{ _b.style.backgroundImage='url("'+u+'")'; if(ov.parentNode) ov.parentNode.removeChild(ov); }catch(e){} }, 600);
+      setTimeout(function(){ try{ if(u===_spotBgCur){ _b.style.backgroundImage='url("'+u+'")'; } if(ov.parentNode) ov.parentNode.removeChild(ov); }catch(e){} }, 600);
     };
-    im.onerror=function(){ try{ _b.style.backgroundImage='url("'+u+'")'; }catch(e){} };
+    im.onerror=function(){ try{ if(u===_spotBgCur){ _b.style.backgroundImage='url("'+u+'")'; } }catch(e){} };
     im.src=u;
   }
   var nsData={}, artSizeCur='full', arightCur=true, nsFallback=false;
@@ -879,8 +899,17 @@
       ? ('/localtv/asset?name=cover&v='+encodeURIComponent(String(lastRev)))
       : hiRes(np.art_url||'');
     var art=document.getElementById('art');
-    artMode=(np.art_mode||'album'); artUrls=(np.artist_image_urls||[]); artAlbum=url;
+    artMode=(np.art_mode||'album'); artAlbum=url;
     var _artPending=!!np.artist_images_pending;   // broker still looking up this artist's Fanart
+    var _artistNew=((np.artist||'')!==_artistShown); _artistShown=(np.artist||'');
+    var _urlsIn=(np.artist_image_urls||[]);
+    if(_urlsIn.length || !_artPending || _artistNew){ artUrls=_urlsIn; }   // same artist, slow re-check: keep the photos we have
+    if(_artistNew){
+      if(art.classList.contains('artistimg') || art.getAttribute('data-kind')==='artist'){ artNeutral(); }
+      var _ovs=document.querySelectorAll('.spotov'); for(var _oi=0;_oi<_ovs.length;_oi++){ if(_ovs[_oi].parentNode) _ovs[_oi].parentNode.removeChild(_ovs[_oi]); }
+    }
+    var _rotNew=Math.max(3,Math.min(60,parseInt(np.rotate_secs,10)||10))*1000;
+    if(_rotNew!==_rotMs){ _rotMs=_rotNew; if(artTimer){ clearTimeout(artTimer); artTimer=setTimeout((artMode==='spotlight')?spotTick:artTick, artIv()); } }
     artTrans=((p.transition||{}).art_transition)||'crossfade';
     slideTrans=((p.transition||{}).slideshow_transition)||'crossfade';
     // Reset the artist-image rotation index ONLY when the image SET changes (new artist, or images
@@ -890,12 +919,13 @@
     if(artMode!==_artModePrev){ stopArtRotate(); _setChanged=true; } _artModePrev=artMode;   // mode switch -> clear timer so the new mode re-inits (GDe 2026-12-12 regression fix)
     var _haveArt=artUrls.length>0;
     if((artMode==='artist'||artMode==='rotate') && _haveArt){
-      if(!artTimer || _setChanged){
-        stopArtRotate(); if(_setChanged){ artIdx=0; }
+      // Rotate: a new song shows its jacket first (with the chosen transition); the photo index carries on.
+      if(!artTimer || _setChanged || (artMode==='rotate' && url!==artPrevAlbum)){
+        stopArtRotate(); if(_setChanged){ artIdx=(artMode==='rotate')?-1:0; }
         if(artMode==='artist'){ artShowingArtist=true; setArt(artUrls[artIdx%artUrls.length], true); }
-        else { artShowingArtist=false; setArt(url, false); }
-        artTimer=setTimeout(artTick, _promoArtIvMs||15000);
-      } else if(artMode==='rotate' && !artShowingArtist){ setArt(url, false); }   // same artist, new song: refresh jacket, keep rotation index
+        else { setArt(url, false); }
+        artTimer=setTimeout(artTick, artIv());
+      }
     } else if(artMode==='artist'){
       // No artist image: hold NEUTRAL while still looking (never flash the jacket or the previous
       // artist); show the big jacket ONLY once the artist is CONFIRMED to have none. (GDe 2027-01-01)
@@ -904,7 +934,7 @@
       else { setArt(url, false); }
     } else if(artMode==='spotlight'){
       setArt(url, false);   // album cover -> bottom-right thumbnail (CSS .spotlight sizes it)
-      if(artUrls.length>1){ if(!artTimer || _setChanged){ stopArtRotate(); if(_setChanged){ artIdx=0; } artTimer=setTimeout(spotTick, 15000); } }
+      if(artUrls.length>1){ if(!artTimer || _setChanged){ stopArtRotate(); if(_setChanged){ artIdx=0; } artTimer=setTimeout(spotTick, artIv()); } }
       else { stopArtRotate(); }
     } else { stopArtRotate(); setArt(url, false); }
     artPrevAlbum=url; artPrevArtist=_artistKey;

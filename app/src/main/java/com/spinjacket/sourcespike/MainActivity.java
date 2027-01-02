@@ -1214,17 +1214,22 @@ public class MainActivity extends Activity {
      *  owner assets), then hand it to the display server. Per-song, but cheap (the broker
      *  composer makes no external calls). Failure leaves the last look (or minimal) in place. */
     private int artistRetries = 0;
+    /** True when this song is no longer the one on screen. An empty lastPushedKey means "nothing
+     *  pushed yet", which must still allow settings changes to apply. */
+    private boolean isStaleTrack(String title, String artist) {
+        if (title.isEmpty() && artist.isEmpty()) return false;
+        String cur = lastPushedKey;
+        return !cur.isEmpty() && !(title + "\u0001" + artist).equals(cur);
+    }
     private void refreshLook(String title, String artist, String album, String cover) {
         try {
             // No wrong artist: if the track moved on since this (possibly re-scheduled) call was
             // queued, drop it so a slow artist-image lookup can't paint the previous song's art. (GDe 2027-01-01)
-            if (!(title.isEmpty() && artist.isEmpty())) {
-                String _k = title + "\u0001" + artist;
-                if (!_k.equals(lastPushedKey)) return;
-            }
+            if (isStaleTrack(title, artist)) return;
             String payload = postLocalState(title, artist, album, cover);
+            if (isStaleTrack(title, artist)) return;   // the song changed while the broker was answering
             if (payload != null) {
-                if (server != null) server.setComposed(payload);
+                if (server != null) server.setComposed(payload, artist);
                 if (server != null) { String c = lastSettingsCode; server.setSettingsQr(c.isEmpty() ? "" : (BROKER + "/qr?s=" + c), c.isEmpty() ? "" : (BROKER + "/standalone/settings?s=" + c)); }
                 updateAutoOrder(payload);
                 // Artist-image cold miss: an artist mode is selected but Fanart/MusicBrainz was
@@ -1241,7 +1246,7 @@ public class MainActivity extends Activity {
                         if (artistRetries < 4 && poller != null && !poller.isShutdown()) {
                             artistRetries++;
                             final String ft=title, fa=artist, fal=album, fcv=cover;
-                            poller.schedule(() -> refreshLook(ft, fa, fal, fcv), 1500, TimeUnit.MILLISECONDS);
+                            poller.schedule(() -> resolveExec.execute(() -> refreshLook(ft, fa, fal, fcv)), 1500, TimeUnit.MILLISECONDS);
                         }
                     } else {
                         // Have images, or the artist is CONFIRMED to have none -> stop re-checking
