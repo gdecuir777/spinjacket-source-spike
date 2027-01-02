@@ -343,7 +343,7 @@ public class MainActivity extends Activity {
         lastPushedKey = "";          // show the song that is playing right away
         log("Linked to an account.");
         primeLook();
-        ui.post(this::showPage);
+        ui.post(() -> { if (menuOpen) pageKey(KeyEvent.KEYCODE_BACK); showPage(); });   // the picker with the link code has done its job
     }
 
     /** Free version, Menu button: the shared picker already has a "scan with your phone" spot, so hand it a link code. Once the

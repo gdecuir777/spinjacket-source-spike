@@ -243,7 +243,7 @@ public class DisplayServer {
                 asked = 1;
                 writeResponse(c, 200, "text/html; charset=utf-8", html.getBytes(StandardCharsets.UTF_8));
             } else if (path.equals("/localtv/state")) {
-                if (asked > 0) asked++;
+                if (asked > 0 && param(query, "since").matches("-?\\d+")) asked++;   // only the page itself counts
                 writeResponse(c, 200, "application/json; charset=utf-8",
                         stateJson(param(query, "since")).getBytes(StandardCharsets.UTF_8));
             } else if (path.equals("/localtv/asset")) {
