@@ -72,6 +72,11 @@ def go():
     adb('shell', 'am', 'start', '-n', PK + '/.MainActivity'); T('opens again with the music', until(lambda: scr()[0] is False and 'pic/a' in scr()[2], 25), scr()[:3]); time.sleep(3)
     for _ in range(5): key('KEYCODE_MEDIA_PLAY_PAUSE')
     time.sleep(1); shot('diagnostics'); key('KEYCODE_BACK')
+    dom = lambda: st()['last']['now_playing'].get('dominant')
+    for pic, want in (('grey', ''), ('huge', '#'), ('flaky', '#')):
+        room(A, 'PLAYING', 'Color ' + pic, 'The Testers'); until(lambda: ('pic/' + pic) in scr()[2], 25)
+        d = until(lambda: (dom() or 'none').startswith('#') if want else dom() == '', 25); T('color from a %s cover (%.0fs)' % (pic, d or -1), d is not None, dom())
+    room(A, 'PLAYING', 'Song One', 'The Testers'); until(lambda: 'pic/a' in scr()[2], 25)
     ctl(look='medium'); time.sleep(8); shot('medium_with_bars'); ctl(look='portrait'); time.sleep(9); shot('portrait'); ctl(look='portrait_left'); time.sleep(9); shot('portrait_other_way'); ctl(look='no_auto'); T('phone switch: do not start by itself', until(lambda: 'false' in pref('sj_autostart'), 20), pref('sj_autostart')); ctl(look='pro'); T('and on again', until(lambda: 'true' in pref('sj_autostart'), 20)); time.sleep(3)
     # the display page updates itself
     was = raw()['build']; ctl(engine='dNEWER'); d = until(lambda: raw()['build'] == 'dNEWER', 25); T('a newer display is fetched by itself (%.0fs)' % (d or -1), d, raw()['build']); time.sleep(8); T('and is kept', pref('sj_engine_app') != '', pref('sj_engine_app')); shot('newer_display'); drawn('newer display')

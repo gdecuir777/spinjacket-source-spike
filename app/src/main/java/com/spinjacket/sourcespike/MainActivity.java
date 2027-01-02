@@ -100,6 +100,7 @@ public class MainActivity extends Activity {
     // 2b/2c: album dominant color (for the broker gradient) + playback position/duration + the
     // device wall-clock at the position read (so the engine can interpolate synced lyrics).
     private volatile String lastDominant = "";
+    private volatile int dominantTries = 0;       // > 0: the cover could not be read for its color yet, tries left
     private volatile String lastSettingsCode = "";   // per-screen settings code from the broker (QR control; Pro only)
     private volatile long lastPosMs = 0, lastDurMs = 0, lastPosWall = 0;
     // Playback position captured PER zone during the probe loop (ip -> {posMs,durMs,posWall}). probe()
@@ -1033,7 +1034,9 @@ public class MainActivity extends Activity {
         if (token.isEmpty()) { long n = System.currentTimeMillis(); if (server.hasLook() && n - freeLookAt < 600000L) return; freeLookAt = n; }
         if (!lookBusy.compareAndSet(false, true)) return;   // one at a time: a slow answer must not build a queue in front of the next cover
         final String t = lastTitle, a = lastArtist, al = lastAlbum, cv = lastCover;
-        try { resolveExec.execute(() -> { try { refreshLook(t, a, al, cv); } finally { lookBusy.set(false); } }); } catch (RuntimeException closed) { lookBusy.set(false); }
+        try { resolveExec.execute(() -> { try {
+            if (dominantTries > 0 && cv.equals(lastCover)) { dominantTries--; String d = extractDominantHex(cv); if (d != null) { lastDominant = d; dominantTries = 0; } }
+            refreshLook(t, a, al, cv); } finally { lookBusy.set(false); } }); } catch (RuntimeException closed) { lookBusy.set(false); }
     }
     private volatile long freeLookAt = 0;
     private final java.util.concurrent.atomic.AtomicBoolean lookBusy = new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -1063,13 +1066,20 @@ public class MainActivity extends Activity {
     /** Album dominant VIBRANT color for the broker gradient (Bucket 2b). Faithful port of the PC
      *  _extract_dominant_vibrant + get_gradient_colors fallback: downscale the cover, vote each
      *  colorful pixel's vibrancy into one of 12 half-rotated hue buckets, take the winning bucket's
-     *  vibrancy-weighted mean, reject dark/monochrome. Returns "#rrggbb", or "" (broker keeps neutral). */
+     *  vibrancy-weighted mean, reject dark/monochrome. Returns "#rrggbb", "" = this cover has no color (the broker
+     *  then uses the PC's teal), or null = the picture could not be read, so lookTick tries again. */
     private String extractDominantHex(String coverUrl) {
         try {
             if (coverUrl == null || !coverUrl.startsWith("http")) return "";
-            byte[] bytes = httpGetBytes(coverUrl, 6000);
-            Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
-            if (bmp == null) return "";
+            byte[] bytes = httpGetBytes(coverUrl, 10000);
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.length, o);
+            int big = Math.max(o.outWidth, o.outHeight);
+            o.inJustDecodeBounds = false; o.inSampleSize = 1;
+            while (big / (o.inSampleSize * 2) >= 300) o.inSampleSize *= 2;   // a huge cover must not run a small stick out of memory
+            Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, o);
+            if (bmp == null) return null;
             int W = bmp.getWidth(), H = bmp.getHeight();
             if (W <= 0 || H <= 0) return "";
             int S = 100;
@@ -1107,7 +1117,7 @@ public class MainActivity extends Activity {
             int sat2 = Math.max(r, Math.max(g, b)) - Math.min(r, Math.min(g, b));
             if (avgB < 60 || sat2 < 30) return "";   // get_gradient_colors fallback: too dark/monochrome
             return String.format("#%02x%02x%02x", r & 255, g & 255, b & 255);
-        } catch (Throwable e) { return ""; }
+        } catch (Throwable e) { return null; }
     }
 
     /** Ensure the display has the current track: push title/artist now, resolve the cover
@@ -1149,7 +1159,8 @@ public class MainActivity extends Activity {
                 server.update(title, artist, album, cover == null ? "" : cover);
                 server.setHidden(hide);
                 lastTitle = title; lastArtist = artist; lastAlbum = album; lastCover = (cover == null ? "" : cover);
-                lastDominant = extractDominantHex(cover == null ? "" : cover);   // 2b: album dominant for the broker gradient
+                String dom = extractDominantHex(cover == null ? "" : cover);   // 2b: album dominant for the broker gradient
+                lastDominant = dom == null ? "" : dom; dominantTries = dom == null ? 5 : 0;
                 // Pull the owner's composed look from the broker (tier-gated + assets) and
                 // merge it over the live now-playing. Only when bound to an account.
                 if (!token.isEmpty() || free) refreshLook(title, artist, album, cover == null ? "" : cover);
@@ -1480,14 +1491,19 @@ public class MainActivity extends Activity {
     }
 
     private byte[] httpGetBytes(String url, int timeout) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(Math.min(timeout, 5000));
-        c.setReadTimeout(timeout);
-        c.setRequestMethod("GET");
-        try (InputStream in = c.getInputStream()) {
-            return readAll(in);
-        } finally {
-            c.disconnect();
+        for (int hop = 0; ; hop++) {
+            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(Math.min(timeout, 5000));
+            c.setReadTimeout(timeout);
+            c.setRequestMethod("GET");
+            try {
+                int code = c.getResponseCode();   // Android does not follow a redirect between https and http by itself; some cover sites use one
+                String to = c.getHeaderField("Location");
+                if (code >= 300 && code < 400 && to != null && hop < 5) { url = new URL(new URL(url), to).toString(); continue; }
+                try (InputStream in = c.getInputStream()) { return readAll(in); }
+            } finally {
+                c.disconnect();
+            }
         }
     }
 

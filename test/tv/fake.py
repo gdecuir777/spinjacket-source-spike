@@ -3,7 +3,7 @@ The emulator reaches this computer's loopback as 10.0.2.2. Extra rooms use 10.99
 import http.server, json, os, socket, struct, threading, zlib, html, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOOKS = json.load(open(HERE + '/looks.json'))
-S = {'paired': False, 'unpaired': False, 'down': False, 'look': 'pro', 'cmd': '', 'hide': '', 'sonos_on': True, 'log': [], 'last': {}, 'frees': 0, 'pairs': 0, 'states': 0, 'engine': '', 'engine_gets': 0,
+S = {'paired': False, 'unpaired': False, 'down': False, 'look': 'pro', 'cmd': '', 'hide': '', 'sonos_on': True, 'log': [], 'last': {}, 'frees': 0, 'pairs': 0, 'states': 0, 'engine': '', 'engine_gets': 0, 'flaky': 0,
      'rooms': {'10.99.0.1': ['Living Room', 'STOPPED', '', ''], '10.99.0.2': ['Kitchen', 'STOPPED', '', ''], 'blu': ['Patio', 'stop', '', '']}}
 
 def png(r, g, b, n=600):
@@ -12,6 +12,11 @@ def png(r, g, b, n=600):
     return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', n, n, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(b''.join(row(y) for y in range(n)))) + chunk(b'IEND', b'')
 PAGE = open(HERE + '/../../app/src/main/assets/local_display.html', encoding='utf-8').read(); CUR = PAGE.split("__TV_BUILD='")[1].split("'")[0]
 PICS = {k: png(*c) for k, c in {'a': (230, 120, 60), 'b': (60, 200, 140), 'slide': (90, 110, 230), 'spk': (240, 210, 60)}.items()}
+PICS['huge'] = png(230, 120, 60, 4000)
+def flat(v, n=600):
+    chunk = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
+    return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', n, n, 8, 0, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(b''.join(b'\0' + bytes([v]) * n for _ in range(n)))) + chunk(b'IEND', b'')
+PICS['grey'] = flat(190)
 
 class Base(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -31,6 +36,10 @@ class Broker(Base):
         if p == '/display/engine':      # a newer display page; 'broken' is one whose code stops before it asks for anything
             S['engine_gets'] += 1; h = PAGE.replace("__TV_BUILD='" + CUR, "__TV_BUILD='" + S['engine'])
             return self.send(h.replace("  function pollState(){", "  null.x; function pollState(){", 1) if S['engine'] == 'broken' else h, 'text/html')
+        if p == '/pic/flaky' and 'Mozilla' not in (self.headers.get('User-Agent') or ''):   # the picture shows, but reading it for its color fails twice
+            S['flaky'] += 1
+            return self.send('', code=503) if S['flaky'] < 3 else self.send(PICS['a'], 'image/png')
+        if p == '/pic/flaky': return self.send(PICS['a'], 'image/png')
         if p.startswith('/pic/'): return self.send(PICS[p[5:]], 'image/png')
         if p.startswith('/display/asset'): return self.send(PICS['slide'], 'image/png') if 'slide' in p else self.send('', code=404)
         self.send('', code=404)
@@ -44,6 +53,7 @@ class Broker(Base):
             S['log'].append(['resolve', b.get('title'), b.get('filter')])
             if b.get('title') == S['hide']: return self.send({'cover': None, 'hidden': True})
             if b.get('title') == 'Radio Jingle': return self.send({'cover': None})
+            if b.get('title', '').startswith('Color '): return self.send({'cover': 'http://10.0.2.2:8800/pic/' + b['title'][6:]})
             return self.send({'cover': 'http://10.0.2.2:8800/pic/' + ('a' if 'One' in b.get('title', '') else 'b')})
         if p == '/display/local-state':
             S['states'] += 1; S['last'] = b
